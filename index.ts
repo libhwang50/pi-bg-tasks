@@ -1,0 +1,376 @@
+/**
+ * pi-bg-tasks — Pi extension.
+ *
+ * Replaces the built-in `bash` tool with one that stops blocking on long-running commands: a command
+ * still running after a configured time is detached, the tool call returns the output captured so far
+ * plus a task id, and the command keeps running. Task status reaches the model either on every turn,
+ * or when the run settles (the end of the model's response), or as soon as a task finishes, or never.
+ *
+ * Everything else about bash stays Pi's own implementation: truncation, temp files, PI_* environment
+ * variables, renderers, error text. See src/bash-tool.ts.
+ */
+
+import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+
+import { REPORT_MODES, resolveConfig, type BgConfig, type FlagValues } from "./src/config.ts";
+import { isTerminal, TaskRegistry, type BgTask } from "./src/registry.ts";
+import { StatusReporter, type ReportDraft } from "./src/reporter.ts";
+import { createBgTools } from "./src/tools.ts";
+import { createBackgroundingBashTool } from "./src/bash-tool.ts";
+import { commandLabel, formatDuration, statusWord, widgetLines } from "./src/format.ts";
+
+const WIDGET_KEY = "pi-bg-tasks";
+const STATUS_KEY = "bg-tasks";
+const LOG_ROOT = join(tmpdir(), "pi-bg-tasks");
+const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+function sanitizeTag(value: string): string {
+	return value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "session";
+}
+
+function flagValues(pi: ExtensionAPI): FlagValues {
+	const flags: FlagValues = {};
+	if (pi.getFlag("bg-off") === true) flags.off = true;
+	const after = pi.getFlag("bg-after");
+	if (typeof after === "string" && after.length > 0) {
+		const parsed = Number(after);
+		flags.afterSec = Number.isFinite(parsed) ? parsed : Number.NaN;
+	}
+	const report = pi.getFlag("bg-report");
+	if (typeof report === "string" && report.length > 0) flags.report = report;
+	return flags;
+}
+
+function toEntryDraft(draft: ReportDraft) {
+	return {
+		type: "custom_message" as const,
+		customType: draft.customType,
+		content: draft.content,
+		display: draft.display,
+		details: draft.details,
+	};
+}
+
+/**
+ * Only conversational modes can act on a message this extension adds: print and JSON modes send one
+ * prompt, then read the last assistant message, so appending a status message there would hide the
+ * answer and a requested continuation would be dropped. Those modes get a stderr notification instead.
+ */
+function conversationalMode(ctx: ExtensionContext): boolean {
+	return ctx.mode === "tui" || ctx.mode === "rpc";
+}
+
+/** Best-effort cleanup of task logs left behind by older sessions. */
+function pruneOldLogs(): void {
+	try {
+		if (!existsSync(LOG_ROOT)) return;
+		const now = Date.now();
+		for (const entry of readdirSync(LOG_ROOT)) {
+			const dir = join(LOG_ROOT, entry);
+			let files: string[];
+			try {
+				files = readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const file of files) {
+				if (!file.endsWith(".log")) continue;
+				const path = join(dir, file);
+				try {
+					if (now - statSync(path).mtimeMs < LOG_RETENTION_MS) continue;
+					unlinkSync(path);
+				} catch {
+					// Ignore files that vanished or are still in use.
+				}
+			}
+		}
+	} catch {
+		// Cleanup must never fail a session.
+	}
+}
+
+export default function (pi: ExtensionAPI): void {
+	pi.registerFlag("bg-off", {
+		type: "boolean",
+		description: "Run this session without automatic backgrounding (background=\"now\" still works).",
+	});
+	pi.registerFlag("bg-after", {
+		type: "string",
+		description: "Seconds a bash command may run before it is moved to the background.",
+	});
+	pi.registerFlag("bg-report", {
+		type: "string",
+		description: `How task status reaches the model: ${REPORT_MODES.join(" | ")}.`,
+	});
+
+	// Flags are not available while the extension loads, so the first pass ignores them and is redone
+	// on session_start. Tool descriptions are refreshed then as well.
+	const initial = resolveConfig({ cwd: process.cwd(), env: process.env });
+	let config: BgConfig = initial.config;
+	let configWarnings: string[] = initial.warnings;
+	let registry: TaskRegistry | undefined;
+	let reporter = new StatusReporter({ getRegistry: () => currentRegistry(), getConfig: () => config });
+	let lastCtx: ExtensionContext | undefined;
+	let unsubscribeSettled: (() => void) | undefined;
+
+	/** Tools and the reporter ask for the registry instead of capturing one, so /new and /resume work. */
+	function currentRegistry(): TaskRegistry {
+		if (!registry) {
+			// Defensive fallback for tool calls that happen before session_start.
+			registry = new TaskRegistry({ dir: join(LOG_ROOT, sanitizeTag(`pid-${process.pid}`)) });
+			bindRegistryEvents(registry);
+		}
+		return registry;
+	}
+
+	function trackedTasks(): BgTask[] {
+		return (registry?.list() ?? []).filter((task) => task.detachedAt !== null);
+	}
+
+	function refreshUi(): void {
+		const ctx = lastCtx;
+		if (!ctx || ctx.mode !== "tui") return;
+		if (!config.enabled || !config.ui) {
+			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			return;
+		}
+		const owned = trackedTasks();
+		const lines = widgetLines(owned, Date.now());
+		ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined);
+		const running = owned.filter((task) => !isTerminal(task.status)).length;
+		ctx.ui.setStatus(STATUS_KEY, running > 0 ? `bg: ${running} running` : undefined);
+	}
+
+	function registerBashTool(): void {
+		pi.registerTool(
+			createBackgroundingBashTool({
+				getRegistry: () => currentRegistry(),
+				getConfig: () => config,
+				onDetached: () => refreshUi(),
+			}) as unknown as ToolDefinition,
+		);
+}
+
+	function bindRegistryEvents(target: TaskRegistry): void {
+		unsubscribeSettled?.();
+		unsubscribeSettled = target.onSettled((task: BgTask) => {
+			if (task.detachedAt === null) return; // a foreground command leaves nothing behind
+			refreshUi();
+			const ctx = lastCtx;
+			if (ctx && config.ui) {
+				// In print and JSON modes this writes to stderr, which keeps stdout clean.
+				ctx.ui.notify(
+					`${task.id} ${statusWord(task.status)} · ${commandLabel(task.command, 60)} · log: ${task.outputPath}`,
+					task.status === "completed" ? "info" : "warning",
+				);
+			}
+			// report = "complete": deliver the result the moment it lands and wake a follow-up turn.
+			if (ctx && conversationalMode(ctx)) {
+				const draft = reporter.completionDraft(task);
+				if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
+			}
+		});
+	}
+
+	registerBashTool();
+	for (const tool of createBgTools({
+		getRegistry: () => currentRegistry(),
+		getConfig: () => config,
+		onChanged: () => refreshUi(),
+	})) {
+		pi.registerTool(tool);
+	}
+
+	pi.on("session_start", (_event, ctx) => {
+		lastCtx = ctx;
+		const resolved = resolveConfig({ cwd: ctx.cwd, env: process.env, flags: flagValues(pi) });
+		config = resolved.config;
+		configWarnings = resolved.warnings;
+		// A fresh registry per session: task ids and logs belong to the session that created them.
+		registry = new TaskRegistry({ dir: join(LOG_ROOT, sanitizeTag(ctx.sessionManager.getSessionId())) });
+		reporter = new StatusReporter({ getRegistry: () => currentRegistry(), getConfig: () => config });
+		bindRegistryEvents(registry);
+		pruneOldLogs();
+		registerBashTool();
+		if (configWarnings.length > 0) ctx.ui.notify(`pi-bg-tasks: ${configWarnings[0]}`, "warning");
+		refreshUi();
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		lastCtx = ctx;
+		if (registry) {
+			if (!config.keepOnShutdown) registry.stopAll("session ended");
+			registry.closeAll();
+		}
+		unsubscribeSettled?.();
+		unsubscribeSettled = undefined;
+		ctx.ui.setWidget(WIDGET_KEY, undefined);
+		ctx.ui.setStatus(STATUS_KEY, undefined);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		lastCtx = ctx;
+		reporter.beginRun();
+	});
+
+	// Elapsed times are part of the widget, so refresh at turn boundaries rather than by timer.
+	pi.on("turn_start", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshUi();
+	});
+
+	// report = "turn": one status block per turn, before the next model request.
+	pi.on("turn_end", (event) => {
+		const drafts = reporter.turnDrafts();
+		if (drafts.length === 0) return;
+		return { entries: [...event.entries, ...drafts.map(toEntryDraft)] };
+	});
+
+	// End of the model's response: finished results reach the model here, with at most a bounded
+	// number of extra continuations. Single-shot modes already received the stderr notification, so
+	// nothing is appended and no extra turn is forced.
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (!conversationalMode(ctx)) return;
+		const report = reporter.settleReport({ canContinue: event.context.canContinue });
+		if (report.drafts.length === 0 && !report.requestContinue) return;
+		return {
+			entries: [...event.entries, ...report.drafts.map(toEntryDraft)],
+			continue: event.continue === true || report.requestContinue,
+		};
+	});
+
+	pi.registerCommand("bg", {
+		description: "Background shell tasks: list, inspect, stop, and change settings",
+		handler: async (args, ctx) => {
+			lastCtx = ctx;
+			const parts = args.trim().length === 0 ? [] : args.trim().split(/\s+/);
+			const command = parts[0] ?? "";
+			const tasks = currentRegistry();
+			const owned = trackedTasks();
+			const findTask = (id: string | undefined): BgTask | undefined => {
+				if (!id) {
+					ctx.ui.notify("usage: /bg <id>; /bg lists the task ids", "warning");
+					return undefined;
+				}
+				const task = tasks.get(id);
+				if (!task) ctx.ui.notify(`no task "${id}" in this session (ids look like bg-3)`, "warning");
+				return task;
+			};
+			const show = (lines: string[], summary: string) => {
+				ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined);
+				ctx.ui.notify(summary, "info");
+				refreshUi();
+			};
+			const applyConfig = (next: BgConfig, note?: string) => {
+				config = next;
+				if (note) configWarnings = [...configWarnings, note];
+				registerBashTool();
+				refreshUi();
+			};
+
+			switch (command) {
+				case "":
+				case "list": {
+					if (owned.length === 0) {
+						ctx.ui.notify(
+							`no background tasks; bash commands still running after ${config.backgroundAfterSec}s move to the background automatically`,
+							"info",
+						);
+						return;
+					}
+					const running = owned.filter((task) => !isTerminal(task.status)).length;
+					show(
+						widgetLines(owned, Date.now(), Math.max(3, config.statusMaxTasks)),
+						`${owned.length} task(s): ${running} running, ${owned.length - running} finished · logs in ${tasks.dir}`,
+					);
+					return;
+				}
+				case "status": {
+					const task = findTask(parts[1]);
+					if (!task) return;
+					const tail = tasks.readTail(task, 2000).text.split("\n").slice(-20);
+					show(
+						[
+							`${task.id} ${statusWord(task.status)} · ${formatDuration(((task.finishedAt ?? Date.now()) - task.startedAt) / 1000)} · ${task.command}`,
+							`log: ${task.outputPath}`,
+							...tail.map((line) => `  ${line}`),
+						],
+						`${task.id} ${statusWord(task.status)} · log: ${task.outputPath}`,
+					);
+					return;
+				}
+				case "kill": {
+					const task = findTask(parts[1]);
+					if (!task) return;
+					const requested = tasks.requestKill(task, "stopped with /bg kill");
+					ctx.ui.notify(
+						requested ? `stop requested for ${task.id}` : `${task.id} already ${statusWord(task.status)}`,
+						requested ? "info" : "warning",
+					);
+					refreshUi();
+					return;
+				}
+				case "clear": {
+					const removed = tasks.clearFinished();
+					ctx.ui.notify(`cleared ${removed} finished task(s) from the list (log files kept)`, "info");
+					refreshUi();
+					return;
+				}
+				case "on":
+				case "off": {
+					applyConfig({ ...config, enabled: command === "on" }, "enable change applies to this session only; set \"enabled\" in the config file to keep it");
+					ctx.ui.notify(`automatic backgrounding ${command === "on" ? "enabled" : "disabled"} for this session`, "info");
+					return;
+				}
+				case "after": {
+					const value = Number(parts[1]);
+					if (!Number.isFinite(value) || value < 0) {
+						ctx.ui.notify("usage: /bg after <seconds>; 0 disables automatic backgrounding", "warning");
+						return;
+					}
+					applyConfig({ ...config, backgroundAfterSec: value });
+					ctx.ui.notify(`commands are backgrounded after ${value}s in this session`, "info");
+					return;
+				}
+				case "report": {
+					const mode = parts[1];
+					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
+						ctx.ui.notify(`usage: /bg report <${REPORT_MODES.join(" | ")}>`, "warning");
+						return;
+					}
+					applyConfig({ ...config, report: mode as BgConfig["report"] });
+					ctx.ui.notify(`task reporting set to "${mode}" for this session`, "info");
+					return;
+				}
+				case "config": {
+					show(
+						[
+							`enabled=${config.enabled} backgroundAfterSec=${config.backgroundAfterSec} report=${config.report}`,
+							`maxTasks=${config.maxTasks} maxTaskSec=${config.maxTaskSec} reportRunning=${config.reportRunning}`,
+							`keepOnShutdown=${config.keepOnShutdown} ui=${config.ui} neverBackground=${config.neverBackground.length}`,
+							`logs: ${tasks.dir}`,
+						],
+						"pi-bg-tasks settings for this session (shown above the editor)",
+					);
+					return;
+				}
+				default: {
+					const task = tasks.get(command);
+					if (task) {
+						ctx.ui.notify(`${task.id} ${statusWord(task.status)} · log: ${task.outputPath}`, "info");
+						show(widgetLines([task], Date.now(), 2), `${task.id} ${statusWord(task.status)} · log: ${task.outputPath}`);
+						return;
+					}
+					ctx.ui.notify(
+						"usage: /bg [list | <id> | status <id> | kill <id> | clear | on | off | after <s> | report <mode> | config]",
+						"info",
+					);
+				}
+			}
+		},
+	});
+}
