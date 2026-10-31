@@ -112,25 +112,45 @@ test("no continuation is requested when the context has no room", () => {
 	assert.equal(report.requestContinue, false);
 });
 
-test('report = "complete" produces one notice per terminal task', () => {
-	const h = harness({ report: "complete" });
+test("wake on hands over each finished task once, and nothing repeats it", () => {
+	const h = harness({ report: "turn", wakeOnComplete: true });
 	const task = h.start("npm test");
-	assert.equal(h.reporter.completionDraft(task), undefined, "still running");
+	assert.equal(h.reporter.wakeDraft(task), undefined, "still running");
 	h.registry.finish(task, { status: "completed", exitCode: 0 });
-	const draft = h.reporter.completionDraft(task);
+	const draft = h.reporter.wakeDraft(task);
 	assert.ok(draft);
 	assert.match(String(draft?.content), /bg-1 completed/);
-	// Reported immediately, so settle has nothing left to deliver.
+	// Handed over as soon as it finished, so neither the turn block nor settle repeats it.
+	assert.deepEqual(h.reporter.turnDrafts(), []);
 	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
 });
 
-test('report = "off" never reports on its own', () => {
-	const h = harness({ report: "off" });
+test("wake off leaves finished results to the report mode", () => {
+	const h = harness({ report: "settle", wakeOnComplete: false });
+	const task = h.start("npm test");
+	h.registry.finish(task, { status: "failed", exitCode: 7 });
+	assert.equal(h.reporter.wakeDraft(task), undefined, "nothing is volunteered on completion");
+	const report = h.reporter.settleReport({ canContinue: true });
+	assert.equal(report.drafts.length, 1, "settle is where the result lands instead");
+	assert.equal(report.requestContinue, true);
+});
+
+test('report "off" with wake on stays quiet about running tasks', () => {
+	const h = harness({ report: "off", wakeOnComplete: true });
+	const task = h.start("npm test");
+	assert.deepEqual(h.reporter.turnDrafts(), []);
+	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
+	h.registry.finish(task, { status: "completed", exitCode: 0 });
+	assert.ok(h.reporter.wakeDraft(task), "the finished result still reaches the model");
+});
+
+test("off and off is silent: nothing proactive at all", () => {
+	const h = harness({ report: "off", wakeOnComplete: false });
 	const task = h.start("npm test");
 	h.registry.finish(task, { status: "failed", exitCode: 7 });
 	assert.deepEqual(h.reporter.turnDrafts(), []);
 	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
-	assert.equal(h.reporter.completionDraft(task), undefined);
+	assert.equal(h.reporter.wakeDraft(task), undefined);
 });
 
 test("disabling the extension disables all reporting", () => {

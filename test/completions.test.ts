@@ -60,8 +60,9 @@ test("after suggests the current threshold first and other sensible ones", () =>
 
 test("report explains each mode as it completes it", () => {
 	const items = completeArgs("report ", context());
-	assert.deepEqual(values(items), ["report turn", "report settle", "report complete", "report off"]);
-	assert.match(items[0]?.description ?? "", /every turn/);
+	assert.deepEqual(values(items), ["report turn", "report settle", "report off"]);
+	assert.match(items[0]?.description ?? "", /inside the run, before the next model request/);
+	assert.match(items[1]?.description ?? "", /as a follow-up/);
 	assert.deepEqual(values(completeArgs("report s", context())), ["report settle"]);
 });
 
@@ -71,13 +72,20 @@ test("subcommands that take no arguments complete nothing more", () => {
 	}
 });
 
+test("wake completes on and off and marks what is already set", () => {
+	const on = context({ config: { ...DEFAULT_CONFIG, wakeOnComplete: true } });
+	assert.deepEqual(values(completeArgs("wake ", on)), ["wake on", "wake off"]);
+	assert.match(completeArgs("wake ", on)[0]?.description ?? "", /already on/);
+	assert.match(completeArgs("wake ", on)[1]?.description ?? "", /stay silent about finished tasks/);
+	assert.deepEqual(values(completeArgs("wake of", on)), ["wake off"]);
+	const off = context({ config: { ...DEFAULT_CONFIG, wakeOnComplete: false } });
+	assert.match(completeArgs("wake ", off)[0]?.description ?? "", /hand the result to the model/);
+	assert.match(completeArgs("wake ", off)[1]?.description ?? "", /already off/);
+	assert.deepEqual(values(completeArgs("wake", on)), ["wake "]);
+});
+
 test("forgotten leading spaces and half-typed words still work", () => {
-	assert.deepEqual(values(completeArgs("  report ", context())), [
-		"report turn",
-		"report settle",
-		"report complete",
-		"report off",
-	]);
+	assert.deepEqual(values(completeArgs("  report ", context())), ["report turn", "report settle", "report off"]);
 	assert.deepEqual(values(completeArgs("kill bg", context())), ["kill bg-1", "kill bg-3"]);
 });
 

@@ -13,7 +13,25 @@ function tempDir(): string {
 test("defaults are safe and report at settle", () => {
 	assert.equal(DEFAULT_CONFIG.enabled, true);
 	assert.equal(DEFAULT_CONFIG.report, "settle");
+	assert.equal(DEFAULT_CONFIG.wakeOnComplete, true, "a finished task wakes the model by default");
 	assert.ok(DEFAULT_CONFIG.backgroundAfterSec > 0);
+});
+
+test("wake-on-completion is a switch of its own, set by file, environment or flags", () => {
+	assert.deepEqual(parseConfigValues({ wakeOnComplete: false }, "unit").values, { wakeOnComplete: false });
+	assert.deepEqual(envLayer({ PI_BG_WAKE: "off" }).values, { wakeOnComplete: false });
+	assert.deepEqual(flagLayer({ wake: false }).values, { wakeOnComplete: false });
+	assert.deepEqual(parseConfigValues({ wakeOnComplete: "maybe" }, "unit").warnings.length, 1);
+});
+
+test('the removed "complete" mode becomes settle with wake, and says so', () => {
+	const layer = parseConfigValues({ report: "complete" }, "unit");
+	assert.deepEqual(layer.values, { report: "settle", wakeOnComplete: true });
+	assert.match(layer.warnings[0] ?? "", /not a mode any more; using "settle" with wake on/);
+	const env = envLayer({ PI_BG_REPORT: "complete" });
+	assert.equal(env.values.report, "settle");
+	assert.equal(env.values.wakeOnComplete, true);
+	assert.match(env.warnings[0] ?? "", /PI_BG_REPORT/);
 });
 
 test("bad values are reported and ignored instead of failing startup", () => {

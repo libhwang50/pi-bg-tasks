@@ -30,11 +30,6 @@ const outputSchema = Type.Object({
 	from: Type.Optional(Type.Union([Type.Literal("tail"), Type.Literal("head")], { description: "Which end of the log to read. Default \"tail\"." })),
 });
 
-const waitSchema = Type.Object({
-	task_id: Type.String({ description: "Task id, e.g. \"bg-3\"." }),
-	max_wait_seconds: Type.Optional(Type.Integer({ description: "Give up waiting after this many seconds. Default 120, max 900." })),
-});
-
 const killSchema = Type.Object({
 	task_id: Type.String({ description: "Task id, e.g. \"bg-3\"." }),
 	reason: Type.Optional(Type.String({ description: "Short reason recorded in the task note." })),
@@ -52,28 +47,6 @@ const structuredTask = Type.Object({
 
 function asText(text: string) {
 	return [{ type: "text" as const, text }];
-}
-
-/**
- * Wait for a task, but give up as soon as the harness cancels the tool call. The task itself keeps
- * running either way; only the wait ends.
- */
-async function waitWithAbort(
-	registry: TaskRegistry,
-	task: BgTask,
-	timeoutMs: number,
-	signal?: AbortSignal,
-): Promise<{ settled: boolean; aborted?: boolean }> {
-	if (!signal) return registry.waitFor(task, timeoutMs);
-	if (signal.aborted) return { settled: false, aborted: true };
-	return new Promise((resolve) => {
-		const onAbort = () => resolve({ settled: false, aborted: true });
-		signal.addEventListener("abort", onAbort, { once: true });
-		void registry.waitFor(task, timeoutMs).then((result) => {
-			signal.removeEventListener("abort", onAbort);
-			resolve(result);
-		});
-	});
 }
 
 function taskStruct(task: BgTask, now: number) {
@@ -212,52 +185,6 @@ export function createBgTools(deps: BgToolDeps): ToolDefinition<any, any, any>[]
 		},
 	};
 
-	const wait: ToolDefinition<any, any, any> = {
-		name: "bg_wait",
-		label: "bg_wait",
-		description:
-			"Wait for one background shell task to finish, up to a bounded time. Returns its final status and output tail. " +
-			"Prefer doing other work instead of waiting when the result is not needed yet.",
-		promptSnippet: "Wait for a background shell task to finish.",
-		parameters: waitSchema,
-		outputSchema: Type.Object({
-			task: structuredTask,
-			settled: Type.Boolean(),
-			waited_seconds: Type.Number(),
-			output_tail: Type.String(),
-		}),
-		annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-		execute: async (_toolCallId, params: { task_id: string; max_wait_seconds?: number }, signal?: AbortSignal) => {
-			const registry = deps.getRegistry();
-			const task = registry.get(params.task_id);
-			if (!task) throw unknownTask(params.task_id);
-			const limit = Math.max(0, Math.min(params.max_wait_seconds ?? 120, 900));
-			const startedAt = registry.now();
-			const result = await waitWithAbort(registry, task, limit * 1000, signal);
-			const now = registry.now();
-			registry.markReported([task]);
-			deps.onChanged?.();
-			const tail = oneLine(registry.readTail(task, 4000).text, 2000);
-			const waited = (now - startedAt) / 1000;
-			const header = result.settled
-				? `${task.id} ${task.status}${task.exitCode === null ? "" : ` (exit ${task.exitCode})`} after ${formatDuration(((task.finishedAt ?? now) - task.startedAt) / 1000)}`
-				: result.aborted
-					? `wait cancelled after ${formatDuration(waited)}; ${task.id} keeps running in the background and will report itself when it ends`
-					: `${task.id} still running after waiting ${formatDuration(waited)} (task ${task.id} keeps running; use bg_wait again or bg_kill to stop it)`;
-			const text = [header, `log: ${task.outputPath}`, "", tail.length > 0 ? tail : "(no output captured)"].join("\n");
-			return {
-				content: asText(text),
-				details: taskStruct(task, now),
-				structuredContent: {
-					task: taskStruct(task, now),
-					settled: result.settled,
-					waited_seconds: Math.round(waited * 10) / 10,
-					output_tail: tail,
-				},
-			};
-		},
-	};
-
 	const kill: ToolDefinition<any, any, any> = {
 		name: "bg_kill",
 		label: "bg_kill",
@@ -288,5 +215,5 @@ export function createBgTools(deps: BgToolDeps): ToolDefinition<any, any, any>[]
 		},
 	};
 
-	return [status, output, wait, kill];
+	return [status, output, kill];
 }

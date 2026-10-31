@@ -45,10 +45,9 @@ interface RowDef {
 }
 
 const REPORT_MEANING: Record<ReportMode, string> = {
-	turn: "status block at the end of every turn",
-	settle: "results when the response would settle",
-	complete: "each result the moment it lands",
-	off: "nothing proactive, pull with bg_status",
+	turn: "status inside the run, before the next model request",
+	settle: "status when the response ends, as a follow-up",
+	off: "nothing about running tasks, pull with bg_status",
 };
 
 /** Panel order. */
@@ -68,10 +67,16 @@ const ROWS: readonly RowDef[] = [
 	},
 	{
 		id: "report",
-		label: "Report mode",
-		description: "how task status reaches the model",
+		label: "Report running tasks",
+		description: "how the model hears about tasks that are still running",
 		kind: "report",
 		describe: (config) => REPORT_MEANING[config.report],
+	},
+	{
+		id: "wakeOnComplete",
+		label: "Wake when a task ends",
+		description: "hand the result to the model as a follow-up turn once it has settled",
+		kind: "bool",
 	},
 	{
 		id: "reportRunning",

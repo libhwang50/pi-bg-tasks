@@ -71,10 +71,10 @@ function withForegroundMetadata(result: ToolResult): ToolResult {
 	return { ...result, structuredContent: { ...result.structuredContent, backgrounded: false } };
 }
 
-function backgroundResult(result: ToolResult, task: BgTask, registry: TaskRegistry): ToolResult {
+function backgroundResult(result: ToolResult, task: BgTask, registry: TaskRegistry, wake: boolean): ToolResult {
 	const now = registry.now();
 	const partial = textOf(result);
-	const notice = backgroundNotice(task, now);
+	const notice = backgroundNotice(task, now, wake);
 	const text = `${partial.length > 0 ? `${partial}\n\n` : ""}${notice}`;
 	const inner = result.structuredContent ?? {};
 	const innerOutput = typeof inner.output === "string" ? inner.output : partial;
@@ -106,11 +106,14 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 			: " Automatic backgrounding is off; use background=\"now\" to move a command to the background yourself.";
 	const usage =
 		` Pass background="now" to return immediately and keep the command running, or background="never" to always wait.` +
-		` Read moved tasks with bg_status, bg_output, bg_wait, and bg_kill passing their task id.`;
+		` Read moved tasks with bg_status, bg_output, and bg_kill passing their task id.`;
 	const guidelines = [...(shape.promptGuidelines ?? [])];
 	if (config.enabled) {
 		guidelines.push(
-			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, wait for it with bg_wait, stop it with bg_kill.",
+			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, stop it with bg_kill." +
+				(config.wakeOnComplete
+					? " You are told when it finishes, so there is no need to wait for it."
+					: " Nothing announces it when it ends, so check with bg_output before relying on the result."),
 		);
 	}
 
@@ -170,7 +173,7 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 					ctx,
 				)) as ToolResult;
 				if (!handle.isDetached()) return withForegroundMetadata(result);
-				return backgroundResult(result, task, registry);
+				return backgroundResult(result, task, registry, current.wakeOnComplete);
 			} finally {
 				// A command that finished in the foreground leaves no task and no log behind.
 				if (!handle.isDetached()) registry.forget(task);

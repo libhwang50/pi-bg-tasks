@@ -96,14 +96,16 @@ export function statusBlock(options: StatusBlockOptions): string {
 		lines.push(`(${options.tasks.length - shown.length} more tasks omitted; use bg_status to list them.)`);
 	}
 	lines.push(
-		"Use bg_output to read a log, bg_wait to block for one task, bg_kill to stop one. " +
-			"Do not start a backgrounded command again; wait for its result instead.",
+		"Use bg_output to read a log and bg_kill to stop a task. " +
+			(options.config.wakeOnComplete
+				? "A finished task reports itself, so do not start a backgrounded command again."
+				: "Finished tasks stay quiet: check them with bg_status or bg_output."),
 	);
 	return lines.join("\n");
 }
 
 /** Notice appended to a tool result when the command was moved to the background. */
-export function backgroundNotice(task: BgTask, now: number): string {
+export function backgroundNotice(task: BgTask, now: number, wake = true): string {
 	const waited = ((task.detachedAt ?? now) - task.startedAt) / 1000;
 	// Only the explicit-request path skipped waiting, so it must not claim the command ran a while.
 	const head =
@@ -114,7 +116,9 @@ export function backgroundNotice(task: BgTask, now: number): string {
 		head,
 		`command: ${commandLabel(task.command)}`,
 		`log file: ${task.outputPath}`,
-		`The command keeps running without blocking. Check it with bg_status / bg_output / bg_wait / bg_kill, passing task id "${task.id}".`,
+		`The command keeps running without blocking. Check it with bg_status / bg_output / bg_kill, passing task id "${task.id}"${
+			wake ? "; its result will reach you when it finishes." : " — nothing will announce it when it ends."
+		}`,
 	].join("\n");
 }
 

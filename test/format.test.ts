@@ -56,7 +56,7 @@ test("the status block lists tasks with their state, log path, and a next step",
 	assert.match(text, /bg-2 completed exit=0/);
 	assert.match(text, /last output: compiling 42%/);
 	assert.ok(text.includes(finished.outputPath));
-	assert.match(text, /Do not start a backgrounded command again/);
+	assert.match(text, /do not start a backgrounded command again/i);
 });
 
 test("the status block obeys its own size limits", () => {
@@ -99,6 +99,27 @@ test("an immediate background says so instead of claiming it waited", () => {
 
 	const automatic = makeTask(store, "npm run build");
 	assert.match(backgroundNotice(automatic, Date.now() + 25_000), /still running after .* — moved to background/);
+});
+
+test("the notice and the status block say whether a finished task announces itself", () => {
+	const store = registry();
+	const task = makeTask(store, "npm run build");
+	assert.match(backgroundNotice(task, Date.now() + 5_000, true), /its result will reach you when it finishes/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, false), /nothing will announce it when it ends/);
+	store.finish(task, { status: "completed", exitCode: 0 });
+
+	const loud = statusBlock({ tasks: [task], config: DEFAULT_CONFIG, registry: store, now: Date.now() });
+	assert.match(loud, /A finished task reports itself/);
+	const quiet = statusBlock({
+		tasks: [task],
+		config: { ...DEFAULT_CONFIG, wakeOnComplete: false },
+		registry: store,
+		now: Date.now(),
+	});
+	assert.match(quiet, /Finished tasks stay quiet/);
+	for (const text of [loud, quiet]) {
+		assert.equal(text.includes("bg_wait"), false, "there is no bg_wait tool any more");
+	}
 });
 
 test("the widget shows running first and hides when there is nothing", () => {

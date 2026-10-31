@@ -45,9 +45,9 @@ function harness(overrides: Partial<BgConfig> = {}) {
 	return { registry, tools, call, detached, config };
 }
 
-test("four companion tools are registered with machine-readable results", () => {
+test("three companion tools are registered with machine-readable results", () => {
 	const h = harness();
-	assert.deepEqual([...h.tools.keys()].sort(), ["bg_kill", "bg_output", "bg_status", "bg_wait"]);
+	assert.deepEqual([...h.tools.keys()].sort(), ["bg_kill", "bg_output", "bg_status"]);
 	for (const tool of h.tools.values()) {
 		assert.ok(tool.description.length > 0 && tool.promptSnippet, `${tool.name} is described`);
 	}
@@ -102,43 +102,6 @@ test("bg_output reads the log tail within the requested limits", async () => {
 	assert.match(textOf(head), /line 1\n/);
 });
 
-test("bg_wait returns the result of a task that finishes while waiting", async () => {
-	const h = harness();
-	const task = h.detached("npm test");
-	setTimeout(() => {
-		h.registry.appendOutput(task, Buffer.from("2 passed\n"));
-		h.registry.finish(task, { status: "completed", exitCode: 0 });
-	}, 10);
-	const result = await h.call("bg_wait", { task_id: "bg-1", max_wait_seconds: 5 });
-	assert.match(textOf(result), /bg-1 completed/);
-	assert.match(textOf(result), /2 passed/);
-	assert.equal(result.structuredContent.settled, true);
-});
-
-test("bg_wait gives up without touching the task and says so", async () => {
-	const h = harness();
-	const task = h.detached("npm run dev");
-	const result = await h.call("bg_wait", { task_id: "bg-1", max_wait_seconds: 0 });
-	assert.match(textOf(result), /still running/);
-	assert.equal(result.structuredContent.settled, false);
-	assert.equal(task.status, "running", "waiting does not disturb the command");
-});
-
-test("a cancelled bg_wait stops waiting but leaves the command alone", async () => {
-	const h = harness();
-	const task = h.detached("npm run dev");
-	const tool = h.tools.get("bg_wait");
-	assert.ok(tool);
-	const controller = new AbortController();
-	const pending = tool.execute("call-1", { task_id: "bg-1", max_wait_seconds: 30 }, controller.signal, undefined, ctx) as unknown as Promise<LooseResult>;
-	setTimeout(() => controller.abort(), 20);
-	const result = (await pending) as LooseResult;
-	assert.match(textOf(result), /wait cancelled/);
-	assert.match(textOf(result), /keeps running in the background/);
-	assert.equal(result.structuredContent.settled, false);
-	assert.equal(task.status, "running");
-});
-
 test("bg_kill stops a running task and is honest about one that is gone", async () => {
 	const h = harness();
 	const task = h.detached("watch something");
@@ -177,7 +140,6 @@ test("tool results only contain plain data that Pi can clone and store", async (
 		["bg_status", {}],
 		["bg_status", { task_id: "bg-1" }],
 		["bg_output", { task_id: "bg-1" }],
-		["bg_wait", { task_id: "bg-1", max_wait_seconds: 0 }],
 		["bg_kill", { task_id: "bg-1" }],
 	];
 	for (const [name, params] of cases) {

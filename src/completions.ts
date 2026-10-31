@@ -32,7 +32,7 @@ export interface SubCommand {
 	name: string;
 	description: string;
 	/** What follows in the menu, if anything. Shown in the completion description. */
-	takes?: "task" | "seconds" | "mode" | "none";
+	takes?: "task" | "seconds" | "mode" | "switch" | "none";
 }
 
 export const BG_SUBCOMMANDS: readonly SubCommand[] = [
@@ -43,7 +43,8 @@ export const BG_SUBCOMMANDS: readonly SubCommand[] = [
 	{ name: "on", description: "enable automatic backgrounding", takes: "none" },
 	{ name: "off", description: "disable automatic backgrounding", takes: "none" },
 	{ name: "after", description: "detach after N seconds, 0 = only when asked", takes: "seconds" },
-	{ name: "report", description: "how status reaches the model", takes: "mode" },
+	{ name: "report", description: "how running tasks reach the model", takes: "mode" },
+	{ name: "wake", description: "wake the model when a task finishes", takes: "switch" },
 	{ name: "config", description: "open the settings panel", takes: "none" },
 ];
 
@@ -116,6 +117,19 @@ export function completeArgs(argumentPrefix: string, ctx: CompletionContext): Co
 				label: mode,
 				description: reportMeaning(mode),
 			}));
+		case "switch":
+			return ["on", "off"]
+				.filter((value) => value.startsWith(partial))
+				.map((value) => ({
+					value: `${head} ${value}`,
+					label: value,
+					description:
+						value === (ctx.config.wakeOnComplete ? "on" : "off")
+							? `already ${value}`
+							: value === "on"
+								? "hand the result to the model when it finishes"
+								: "stay silent about finished tasks",
+				}));
 		default:
 			return [];
 	}

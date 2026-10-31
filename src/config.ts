@@ -15,9 +15,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export type ReportMode = "turn" | "settle" | "complete" | "off";
+export type ReportMode = "turn" | "settle" | "off";
 
-export const REPORT_MODES: readonly ReportMode[] = ["turn", "settle", "complete", "off"];
+export const REPORT_MODES: readonly ReportMode[] = ["turn", "settle", "off"];
+
+/** Report modes used before 0.x had a separate wake-up switch; they map onto the new pair. */
+const LEGACY_REPORT_MODES: Record<string, { report: ReportMode; wakeOnComplete: boolean }> = {
+	complete: { report: "settle", wakeOnComplete: true },
+};
 
 export interface BgConfig {
 	/** Master switch. When false the bash tool behaves exactly like Pi's built-in bash. */
@@ -28,16 +33,20 @@ export interface BgConfig {
 	 */
 	backgroundAfterSec: number;
 	/**
-	 * How task status reaches the model:
-	 * - "turn": a status block is added at the end of every turn, before the next model request.
-	 * - "settle": status is reported when the run would settle (end of the model's response),
-	 *   with one bounded continuation so the model can act on finished results.
-	 * - "complete": each terminal result is sent as soon as it lands, waking a follow-up turn.
-	 * - "off": never proactively report; the model and the user pull status themselves.
-	 *
-	 * Every mode except "off" also guarantees that terminal results reach the model at settle.
+	 * When the model is told about tasks that are still running:
+	 * - "turn": a status block at the end of every turn, before the next model request. This is where
+	 *   a steering message lands, so the model sees it inside the run it is already doing.
+	 * - "settle": a status block when the model's response would end, as a follow-up would.
+	 * - "off": never proactively; the model and the user pull status themselves.
 	 */
 	report: ReportMode;
+	/**
+	 * Wake-up: when a background task finishes, hand the model its result. The notice goes through Pi's
+	 * follow-up queue, so it lands once the model has ended its turn and settled, and starts a turn of
+	 * its own when the model is already idle. Independent of `report`: "off" plus wake means the model
+	 * only hears about things that actually finished.
+	 */
+	wakeOnComplete: boolean;
 	/** Include still-running tasks in status blocks. */
 	reportRunning: boolean;
 	/** Maximum concurrently tracked shell tasks. Above it, new commands run in the foreground. */
@@ -62,6 +71,7 @@ export const DEFAULT_CONFIG: BgConfig = {
 	enabled: true,
 	backgroundAfterSec: 20,
 	report: "settle",
+	wakeOnComplete: true,
 	reportRunning: true,
 	maxTasks: 8,
 	maxTaskSec: 0,
@@ -92,10 +102,45 @@ const NUMBER_FIELDS = [
 	"statusMaxTasks",
 	"statusTailBytes",
 ] as const;
-const BOOLEAN_FIELDS = ["enabled", "reportRunning", "keepOnShutdown", "keepForegroundLogs", "ui"] as const;
+const BOOLEAN_FIELDS = [
+	"enabled",
+	"wakeOnComplete",
+	"reportRunning",
+	"keepOnShutdown",
+	"keepForegroundLogs",
+	"ui",
+] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolve a report-mode value, mapping the removed "complete" mode onto settle + wake so an existing
+ * config file keeps behaving the same way and says what happened.
+ */
+function applyReportValue(
+	value: unknown,
+	values: Record<string, unknown>,
+	warnings: string[],
+	where: string,
+): void {
+	if (typeof value !== "string") {
+		warnings.push(`${where}: "report" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
+		return;
+	}
+	const legacy = LEGACY_REPORT_MODES[value];
+	if (legacy) {
+		values.report = legacy.report;
+		values.wakeOnComplete = legacy.wakeOnComplete;
+		warnings.push(`${where}: "report": "${value}" is not a mode any more; using "${legacy.report}" with wake on.`);
+		return;
+	}
+	if (!(REPORT_MODES as readonly string[]).includes(value)) {
+		warnings.push(`${where}: "report" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
+		return;
+	}
+	values.report = value as ReportMode;
 }
 
 /** Validate one untrusted object into a partial config, collecting human-readable problems. */
@@ -123,11 +168,7 @@ export function parseConfigValues(raw: unknown, source: string): ConfigLayer {
 			continue;
 		}
 		if (key === "report") {
-			if (typeof value === "string" && (REPORT_MODES as readonly string[]).includes(value)) {
-				values.report = value as ReportMode;
-			} else {
-				warnings.push(`${source}: "report" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-			}
+			applyReportValue(value, values, warnings, source);
 			continue;
 		}
 		if (key === "neverBackground") {
@@ -220,10 +261,7 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 	numeric("PI_BG_STATUS_TAIL_BYTES", "statusTailBytes");
 
 	const report = env.PI_BG_REPORT;
-	if (report !== undefined && report !== "") {
-		if ((REPORT_MODES as readonly string[]).includes(report)) values.report = report as ReportMode;
-		else warnings.push(`environment PI_BG_REPORT: must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-	}
+	if (report !== undefined && report !== "") applyReportValue(report, values, warnings, `environment PI_BG_REPORT`);
 
 	const flag = (name: string, key: (typeof BOOLEAN_FIELDS)[number], invert = false) => {
 		const raw = env[name];
@@ -237,6 +275,7 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 		values[key] = invert ? !truthy : truthy;
 	};
 	flag("PI_BG_DISABLE", "enabled", true);
+	flag("PI_BG_WAKE", "wakeOnComplete");
 	flag("PI_BG_KEEP_ON_SHUTDOWN", "keepOnShutdown");
 	flag("PI_BG_REPORT_RUNNING", "reportRunning");
 	flag("PI_BG_UI", "ui");
@@ -256,6 +295,7 @@ export interface FlagValues {
 	off?: boolean;
 	afterSec?: number;
 	report?: string;
+	wake?: boolean;
 }
 
 /** Command-line overrides from flags this extension registers. */
@@ -267,10 +307,8 @@ export function flagLayer(flags: FlagValues): ConfigLayer {
 		if (Number.isFinite(flags.afterSec) && flags.afterSec >= 0) values.backgroundAfterSec = flags.afterSec;
 		else warnings.push("flag --bg-after: expected a number >= 0, ignored.");
 	}
-	if (flags.report !== undefined) {
-		if ((REPORT_MODES as readonly string[]).includes(flags.report)) values.report = flags.report as ReportMode;
-		else warnings.push(`flag --bg-report: must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-	}
+	if (flags.report !== undefined) applyReportValue(flags.report, values, warnings, "flag --bg-report");
+	if (flags.wake !== undefined) values.wakeOnComplete = flags.wake;
 	return { source: "command line", values: values as Partial<BgConfig>, warnings };
 }
 

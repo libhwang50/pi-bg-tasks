@@ -44,6 +44,8 @@ function flagValues(pi: ExtensionAPI): FlagValues {
 	}
 	const report = pi.getFlag("bg-report");
 	if (typeof report === "string" && report.length > 0) flags.report = report;
+	if (pi.getFlag("bg-wake") === true) flags.wake = true;
+	if (pi.getFlag("bg-no-wake") === true) flags.wake = false;
 	return flags;
 }
 
@@ -106,8 +108,10 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.registerFlag("bg-report", {
 		type: "string",
-		description: `How task status reaches the model: ${REPORT_MODES.join(" | ")}.`,
+		description: `When running tasks are reported to the model: ${REPORT_MODES.join(" | ")}.`,
 	});
+	pi.registerFlag("bg-wake", { type: "boolean", description: "Wake the model with a result when a background task finishes." });
+	pi.registerFlag("bg-no-wake", { type: "boolean", description: "Do not wake the model when a background task finishes." });
 
 	// Flags are not available while the extension loads, so the first pass ignores them and is redone
 	// on session_start. Tool descriptions are refreshed then as well.
@@ -171,9 +175,10 @@ export default function (pi: ExtensionAPI): void {
 					task.status === "completed" ? "info" : "warning",
 				);
 			}
-			// report = "complete": deliver the result the moment it lands and wake a follow-up turn.
-			if (ctx && conversationalMode(ctx)) {
-				const draft = reporter.completionDraft(task);
+			// Wake-up: the result goes into Pi's follow-up queue, so it reaches the model once its turn
+			// has ended and settled, or starts a turn when it is already idle.
+			if (config.wakeOnComplete && ctx && conversationalMode(ctx)) {
+				const draft = reporter.wakeDraft(task);
 				if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
 			}
 		});
@@ -347,6 +352,19 @@ export default function (pi: ExtensionAPI): void {
 					}
 					applyConfig({ ...config, backgroundAfterSec: value });
 					ctx.ui.notify(`commands are backgrounded after ${value}s in this session`, "info");
+					return;
+				}
+				case "wake": {
+					const value = parts[1];
+					if (value !== "on" && value !== "off") {
+						ctx.ui.notify(
+							"usage: /bg wake <on | off>; on hands a finished result to the model as a follow-up turn",
+							"warning",
+						);
+						return;
+					}
+					applyConfig({ ...config, wakeOnComplete: value === "on" });
+					ctx.ui.notify(`wake-up on completion ${value} for this session`, "info");
 					return;
 				}
 				case "report": {

@@ -34,14 +34,14 @@ bash { "command": "npm run build" }
   [command still running after 2s — moved to background, task id bg-1]
   command: npm run build
   log file: /tmp/pi-bg-tasks/<session>/bg-1.log
-  The command keeps running. Use bg_status/bg_output to check it, bg_wait to wait for the result,
-  or bg_kill to stop it.
+  The command keeps running. Check it with bg_status / bg_output / bg_kill, and you will be told
+  when it finishes.
 
   … the model does other work, or just answers you …
 
-  [background task bg-1 completed (exit 0) after 1m 12s]
-  npm run build
-  > vite build … built in 71s
+  [pi-bg-tasks] Background task bg-1 completed (exit 0) after 1m12s.
+  command: npm run build
+  log file: /tmp/pi-bg-tasks/<session>/bg-1.log — read it with bg_output {"task_id": "bg-1"} …
 ```
 
 ## Install
@@ -59,7 +59,8 @@ Or drop `~/.pi/agent/extensions/` symlink to this directory. `pi list` shows wha
 | Behaviour | Default |
 |---|---|
 | A foreground `bash` call is detached after | 20s |
-| Status reaches the model | at settle (end of the model's response) |
+| Running tasks are reported to the model | at settle (end of the model's response) |
+| A finished task wakes the model with its result | yes |
 | Concurrent background tasks per session | 8 |
 | Lifetime cap per background task | none |
 | Task logs | `<tmpdir>/pi-bg-tasks/<session-id>/bg-N.log`, deleted after 7 days |
@@ -87,7 +88,6 @@ Ask for either direction explicitly:
 |---|---|
 | `bg_status` | list tasks (or one task) with status, runtime, log path, and a short output tail |
 | `bg_output` | read the head or tail of a task's log |
-| `bg_wait` | wait for one task up to a bounded time, then return its result |
 | `bg_kill` | stop a task and its process tree |
 
 They are read-only except `bg_kill`, and each result names the log file so a huge output can be read
@@ -109,6 +109,7 @@ breaks startup.
 {
   "backgroundAfterSec": 45,
   "report": "turn",
+  "wakeOnComplete": true,
   "maxTasks": 6,
   "maxTaskSec": 1800,
   "statusTailBytes": 600,
@@ -120,7 +121,8 @@ breaks startup.
 |---|---|---|
 | `enabled` | bool | master switch; false leaves Pi's built-in bash untouched |
 | `backgroundAfterSec` | number | seconds before detaching; `0` disables automatic backgrounding |
-| `report` | `turn` \| `settle` \| `complete` \| `off` | see below |
+| `report` | `turn` \| `settle` \| `off` | when the model is told about tasks that are still running |
+| `wakeOnComplete` | bool | hand a finished result to the model by itself |
 | `reportRunning` | bool | include running tasks in status blocks |
 | `maxTasks` | number | concurrent tracked tasks; above it commands stay foreground |
 | `maxTaskSec` | number | hard lifetime cap per background task, `0` = no cap |
@@ -131,32 +133,44 @@ breaks startup.
 | `neverBackground` | string[] | regex sources matched against the command; the last layer that sets it wins |
 | `ui` | bool | TUI widget and notifications |
 
-### Report modes
+### What reaches the model
+
+Two independent switches, because "tell me what is still running" and "tell me when something
+finishes" are different questions.
+
+`report` — awareness of **running** tasks:
 
 | Mode | What happens |
 |---|---|
-| `turn` | a status block is appended at the end of every turn, before the next model request |
-| `settle` | results are delivered when the run would settle (end of the model's response); at most 2 continuations are requested per run so the model can act on them |
-| `complete` | each terminal result is sent the moment it lands, waking a follow-up turn |
+| `turn` | a status block lands inside the current run, before the next model request — the same place a steering message lands |
+| `settle` | a status block lands when the model's response would end — the position of a follow-up message |
 | `off` | nothing proactive; the model and you pull status with the tools |
 
-`settle` is the default because it is the only point where a finished result can change what the
-model does next without interrupting it. Every mode except `off` still guarantees terminal results
-arrive at settle. In one-shot modes (`-p`, `--mode json`) there is no later turn: `turn` still
-injects into that run, while `settle` and `complete` degrade to a stderr notification so stdout stays
+`wakeOnComplete` — **finished** tasks. With it on (default), the result of a task that ends goes
+into Pi's follow-up queue: it reaches the model once its turn has ended and settled, or starts a turn
+of its own when the model is already idle. With it off, finished results are quiet — they only show up
+in a status block if `report` is on, or when the model asks.
+
+The default pair (`settle` + wake) is the one that changes what the model does next without
+interrupting it. `off` + wake is the minimal useful setting: the model hears about nothing until a
+command actually finishes. In one-shot modes (`-p`, `--mode json`) there is no later turn to wake:
+`turn` still injects into that run, while wake and settle notices go to stderr so stdout stays
 machine-readable.
+
+A config file that still says `"report": "complete"` keeps working: it resolves to `settle` + wake
+and says so in a warning.
 
 ### Environment and flags
 
 ```bash
-PI_BG_AFTER_SEC=45 PI_BG_REPORT=turn pi
-pi --bg-after 45 --bg-report turn --bg-off
+PI_BG_AFTER_SEC=45 PI_BG_REPORT=turn PI_BG_WAKE=off pi
+pi --bg-after 45 --bg-report turn --bg-no-wake --bg-off
 ```
 
-`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT`, `PI_BG_MAX_TASKS`, `PI_BG_TASK_TIMEOUT_SEC`,
-`PI_BG_STATUS_TAIL_BYTES`, `PI_BG_KEEP_ON_SHUTDOWN`, `PI_BG_REPORT_RUNNING`, `PI_BG_UI`,
-`PI_BG_NEVER` (comma-separated regex sources), `PI_BG_CONFIG_FILE`.
-Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`.
+`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT`, `PI_BG_WAKE`, `PI_BG_MAX_TASKS`,
+`PI_BG_TASK_TIMEOUT_SEC`, `PI_BG_STATUS_TAIL_BYTES`, `PI_BG_KEEP_ON_SHUTDOWN`, `PI_BG_REPORT_RUNNING`,
+`PI_BG_UI`, `PI_BG_NEVER` (comma-separated regex sources), `PI_BG_CONFIG_FILE`.
+Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`, `--bg-wake`, `--bg-no-wake`.
 
 ### In-session control
 
@@ -171,7 +185,8 @@ thresholds, report modes — each with a short description.
 /bg clear           drop finished tasks from the list (logs are kept)
 /bg on | off        automatic backgrounding for this session
 /bg after <sec>     threshold for this session (0 disables)
-/bg report <mode>   reporting for this session
+/bg report <mode>   running-task awareness for this session
+/bg wake on | off   whether a finished task wakes the model
 /bg config          settings panel: arrows move, enter or space changes a value, esc closes
 ```
 
@@ -197,7 +212,7 @@ index.ts          wiring only: flags, tools, events, /bg, widget
   src/config-ui.ts  the settings rows as plain data: order, choices, what a choice does
   src/settings-panel.ts  draws those rows with Pi's settings-list component
   src/completions.ts   /bg argument completion as plain data
-  src/tools.ts    bg_status / bg_output / bg_wait / bg_kill
+  src/tools.ts    bg_status / bg_output / bg_kill
   src/bash-tool.ts the bash tool: Pi's definition, our operations and result rewrite
 ```
 
@@ -208,8 +223,8 @@ After that the process is no longer owned by the tool call: nothing re-attaches 
 reads the log.
 
 Status delivery is deliberately boring: task records carry a `reportedAt` marker, so a result that was
-already shown — in a turn block, a settle block, or a completion message — is not shown again, and a
-run cannot be looped by its own report.
+already shown — in a turn block, a settle block, or a wake notice — is not shown again, and a run
+cannot be looped by its own report.
 
 ## Known limits
 
@@ -217,7 +232,8 @@ run cannot be looped by its own report.
 - A detached command's exit code reaches the model only through our notice and tools, not as the
   original tool result.
 - `bg_kill` sends SIGTERM to the process group; a command that traps and ignores it will not stop.
-- One-shot modes (`-p`, `--mode json`) cannot be woken by a finished task (see report modes).
+- One-shot modes (`-p`, `--mode json`) cannot be woken by a finished task (see
+  [What reaches the model](#what-reaches-the-model)).
 - Two commands started in the same turn are backgrounded independently; there is no cross-command
   dependency or job-graph.
 
@@ -233,8 +249,8 @@ The unit tests use fake timers and a fake shell backend, so timing behaviour is 
 waiting: `test/exec.test.ts` covers the gate, `test/reporter.test.ts` covers who is told what and
 when, `test/policy.test.ts` the decision table, `test/registry.test.ts` log and tail handling.
 
-End-to-end smoke checks drive Pi's real UI in a pty (they need a working Pi install; two of them
-need a model):
+End-to-end smoke checks drive Pi's real UI in a pty (they need a working Pi install; only
+`--with-task` needs a model):
 
 ```bash
 pi -e . --print -p "run sleep 30 && echo hi, then read the task"   # headless path

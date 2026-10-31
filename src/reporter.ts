@@ -1,6 +1,11 @@
 /**
  * What the model is told about background tasks, and when.
  *
+ * Two independent switches decide that:
+ * - `report` decides when the model is told about tasks that are still running ("turn" inside the
+ *   current run, "settle" when its response would end, "off" never proactively).
+ * - `wakeOnComplete` decides whether a finished result is handed to the model by itself.
+ *
  * The reporter only produces plain drafts; Pi entry/message shapes stay in index.ts so this policy is
  * unit testable. It never throws: reporting must not break a run.
  */
@@ -76,8 +81,8 @@ export class StatusReporter {
 	}
 
 	/**
-	 * `turn` mode: one status block per turn. Runs are already continuing here, so no continuation is
-	 * requested. Terminal results are marked as reported so settle does not repeat them.
+	 * `report: "turn"`: one status block per turn. The run is already continuing here, so no
+	 * continuation is requested. Terminal results are marked as reported so nothing repeats them.
 	 */
 	turnDrafts(): ReportDraft[] {
 		const config = this.#getConfig();
@@ -98,8 +103,9 @@ export class StatusReporter {
 	}
 
 	/**
-	 * End of the model's response. Every mode except `off` guarantees that terminal results reach the
-	 * model here, and asks for one bounded continuation so the model can act on them.
+	 * End of the model's response. Finished results reach the model here unless the wake-up path has
+	 * already handed them over, and one bounded continuation lets the model act on them. Still-running
+	 * tasks appear only when `report` is not "off" and running tasks are wanted.
 	 */
 	settleReport(options: { canContinue: boolean }): SettleReport {
 		const config = this.#getConfig();
@@ -126,10 +132,10 @@ export class StatusReporter {
 		return { drafts, requestContinue };
 	}
 
-	/** `complete` mode: report each terminal result as soon as it lands. */
-	completionDraft(task: BgTask): ReportDraft | undefined {
+	/** Wake-up: the notice for one finished task, handed over as soon as it lands. */
+	wakeDraft(task: BgTask): ReportDraft | undefined {
 		const config = this.#getConfig();
-		if (!config.enabled || config.report !== "complete") return undefined;
+		if (!config.enabled || !config.wakeOnComplete) return undefined;
 		if (!isTerminal(task.status) || task.detachedAt === null) return undefined;
 		const draft = this.#noticeDraft([task]);
 		if (draft) this.#getRegistry().markReported([task]);

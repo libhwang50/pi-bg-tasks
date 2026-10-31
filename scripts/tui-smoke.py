@@ -14,11 +14,13 @@ import json
 import os
 import pty
 import re
-import select
+import signal
 import struct
 import subprocess
+import tempfile
 import sys
 import termios
+import threading
 import time
 
 EXT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +39,7 @@ class PiTui:
         self.out = bytearray()
         self.fd = None
         self.pid = None
+        self._lock = threading.Lock()
 
     def start(self):
         self.pid, self.fd = pty.fork()
@@ -44,18 +47,24 @@ class PiTui:
             os.environ["TERM"] = "xterm-256color"
             os.execvp(self.cmd[0], self.cmd)
         set_window_size(self.fd)
+        # Drain the pty continuously: an unread pty buffer fills up and blocks Pi when it writes to its
+        # own terminal, which stalls its event loop - timers included.
+        threading.Thread(target=self._drain, daemon=True).start()
         self.pump(6)
 
-    def pump(self, seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            r, _, _ = select.select([self.fd], [], [], 0.2)
-            if not r:
-                continue
+    def _drain(self):
+        while True:
             try:
-                self.out.extend(os.read(self.fd, 65536))
+                data = os.read(self.fd, 65536)
             except OSError:
                 return
+            if not data:
+                return
+            with self._lock:
+                self.out.extend(data)
+
+    def pump(self, seconds):
+        time.sleep(seconds)
 
     def keys(self, text, wait_for):
         os.write(self.fd, (text + "\r").encode("utf-8", "ignore"))
@@ -70,13 +79,34 @@ class PiTui:
             os.close(self.fd)
         except OSError:
             pass
-        try:
-            os.waitpid(self.pid, 0)
-        except ChildProcessError:
-            pass
+        # /exit normally ends the child; if it does not, end it ourselves rather than hang forever.
+        for _ in range(100):
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return None
+            if pid:
+                return status
+            time.sleep(0.05)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                return None
+            for _ in range(40):
+                try:
+                    pid, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    return None
+                if pid:
+                    return status
+                time.sleep(0.05)
+        return None
 
     def screen(self):
-        text = self.out.decode("utf-8", "replace")
+        with self._lock:
+            data = bytes(self.out)
+        text = data.decode("utf-8", "replace")
         text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
         text = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", text)
         return text
@@ -105,6 +135,8 @@ def scenario_commands(pi):
         ("/bg list", 1.2),
         ("/bg after 2", 1.0),
         ("/bg report settle", 1.0),
+        ("/bg wake", 1.0),
+        ("/bg wake off", 1.0),
         ("/bg kill bg-9", 1.0),
         ("/bg nonsense", 1.0),
     ]:
@@ -119,7 +151,9 @@ def scenario_commands(pi):
         ("widget/notify path", "background tasks" in flat.lower()),
         ("usage lists subcommands", "/bg list" in flat and "status" in flat and "config" in flat),
         ("unknown id is handled", "no task" in flat.lower()),
-        ("settings panel opened and closed cleanly", "Report mode" in flat),
+        ("settings panel opened and closed cleanly", "Report running tasks" in flat),
+        ("wake usage is shown", "usage: /bg wake" in flat),
+        ("wake change is reported", "wake-up on completion off" in flat),
     ]
     return report("commands", checks, problems_in(screen))
 
@@ -140,13 +174,13 @@ def scenario_settings(pi):
     pi.keys("/exit", 3.0)
     screen = pi.screen()
     flat = " ".join(screen.split())
-    rows = ["Background long commands", "Background after (s)", "Report mode", "Max tasks per session"]
+    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Max tasks per session"]
     checks = [
         ("Tab completed the subcommand", "/bg after " in flat),
         ("completed text ran as a command", "usage: /bg after" in flat),
         ("settings panel rows", all(row in flat for row in rows)),
         ("row values shown", "true" in flat and re.search(r"Background after \(s\)\s+20", flat) is not None),
-        ("row count shown", "(1/14)" in flat),
+        ("row count shown", "(1/15)" in flat),
         ("cycled value stuck after reopen", re.search(r"Background after \(s\)\s+5", flat) is not None),
         ("change is reported", "changed for this session: backgroundAfterSec" in flat),
     ]
@@ -255,11 +289,98 @@ def transcript_facts(path):
             )
     return calls, results, custom
 
+def transcript_order(path):
+    """Entries of one session transcript in file order: (kind, text) with kind in assistant/toolResult/user/custom."""
+    entries = []
+    if not path or not os.path.exists(path):
+        return entries
+    for line in open(path, encoding="utf-8"):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message") or {}
+        content = message.get("content")
+        text = " ".join(part.get("text", "") for part in content if isinstance(part, dict)) if isinstance(content, list) else str(content or "")
+        if entry.get("type") == "custom_message" or entry.get("customType"):
+            text = str(entry.get("content") or message.get("content") or text)
+            entries.append(("custom", text))
+        elif message.get("role") in ("assistant", "toolResult", "user"):
+            entries.append((message["role"], text))
+    return entries
+
+
+def scenario_wake(pi):
+    """Wake-up: a task that finishes on its own starts a follow-up turn. Nothing else may talk."""
+    marker = "SMOKE_WAKE_TASK"
+    subprocess.run(["pkill", "-f", marker], capture_output=True)
+    pi.keys(
+        'Call the bash tool with exactly these arguments and nothing else: '
+        '{"command": "sleep 6 && echo SMOKE_WAKE_TASK"}. Do not set background or run_in_background. '
+        "Then answer done, and wait for nothing else.",
+        3.0,
+    )
+    session, task_id = "", ""
+    deadline = time.time() + 150
+    while time.time() < deadline and not task_id:
+        session = newest_session(os.getcwd())
+        for kind, text in transcript_order(session):
+            if kind == "toolResult":
+                found = re.search(r"task id (bg-\d+)", text)
+                if found:
+                    task_id = found.group(1)
+                    break
+        if task_id:
+            break
+        time.sleep(1.0)
+
+    # The task ends by itself about 6s in; the notice should only appear once the model has settled.
+    entries, notice_at = [], -1
+    while time.time() < deadline + 90:
+        entries = transcript_order(session)
+        for index, (_, text) in enumerate(entries):
+            if f"Background task {task_id}" in text:
+                notice_at = index
+                break
+        if notice_at >= 0:
+            break
+        time.sleep(2.0)
+    # Being woken means starting a turn: give the model its chance to answer before closing.
+    replied_after = False
+    woke_deadline = time.time() + 90
+    while notice_at >= 0 and not replied_after and time.time() < woke_deadline:
+        entries = transcript_order(session)
+        replied_after = any(kind == "assistant" for kind, _ in entries[notice_at + 1 :])
+        if not replied_after:
+            time.sleep(2.0)
+    settled_first = any(kind == "assistant" for kind, _ in entries[notice_at - 1 : notice_at]) if notice_at > 0 else False
+    pi.keys("/exit", 3.0)
+    result_at = next((i for i, (kind, text) in enumerate(entries) if kind == "toolResult" and f"task id {task_id}" in text), -1)
+    print("[wake] session:", session)
+    print("[wake] task:", task_id, "tool result entry:", result_at, "notice entry:", notice_at, "entries:", len(entries))
+    checks = [
+        ("the command was moved to the background", task_id != ""),
+        ("the model ended its turn before the notice", result_at >= 0 and notice_at > result_at and settled_first),
+        ("the finished task reached the session", notice_at >= 0),
+        ("the model was woken and replied", replied_after),
+    ]
+    result = report("wake", checks, problems_in(pi.screen()))
+    if result:
+        print("--- entries after the notice ---")
+        for kind, text in entries[notice_at:] if notice_at >= 0 else []:
+            print(f"{kind}: {' '.join(text.split())[:160]!r}")
+    return result
+
+
 def main():
     argv = sys.argv[1:]
-    scenario_flags = ("--settings", "--with-task", "--commands")
+    scenario_flags = ("--settings", "--with-task", "--commands", "--wake")
     chosen = [flag for flag in scenario_flags if flag in argv]
-    scenario = {"--settings": "settings", "--with-task": "task", "--commands": "commands"}[chosen[0]] if chosen else "commands"
+    chosen_name = {"--settings": "settings", "--with-task": "task", "--commands": "commands", "--wake": "wake"}[chosen[0]]
+    scenario = chosen_name
+    # Run in a private empty directory: its session slug is unique, so reading "the newest session for
+    # this working directory" can never pick up a session that is not ours.
+    os.chdir(tempfile.mkdtemp(prefix="pi-bg-smoke-"))
     extra = [item for item in argv if item not in scenario_flags]
     if not extra:
         extra = ["--model", "tokenharbor/deepseek-v4.1-flash:free", "--thinking", "off"]
@@ -269,8 +390,13 @@ def main():
         os.environ["PI_BG_AFTER_SEC"] = "20"
     if scenario == "task":
         os.environ["PI_BG_AFTER_SEC"] = "3"
+    if scenario == "wake":
+        # Nothing else may talk: only the wake-up path is under test here.
+        os.environ["PI_BG_AFTER_SEC"] = "3"
+        os.environ["PI_BG_REPORT"] = "off"
+        os.environ["PI_BG_WAKE"] = "on"
     pi.start()
-    handlers = {"commands": scenario_commands, "settings": scenario_settings, "task": scenario_task}
+    handlers = {"commands": scenario_commands, "settings": scenario_settings, "task": scenario_task, "wake": scenario_wake}
     failed = handlers[scenario](pi)
     pi.stop()
     sys.exit(1 if failed else 0)
