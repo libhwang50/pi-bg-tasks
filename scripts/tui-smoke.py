@@ -10,6 +10,7 @@ Exits 1 when the transcript shows an extension error or an expected screen is mi
 Extra arguments are passed to pi (a model is needed for --with-task).
 """
 import fcntl
+import json
 import os
 import pty
 import re
@@ -17,7 +18,6 @@ import select
 import struct
 import subprocess
 import sys
-import tempfile
 import termios
 import time
 
@@ -158,107 +158,102 @@ def scenario_settings(pi):
 
 
 def scenario_task(pi):
-    # A model drives this one, so the checks read what the terminal shows. The process table and the
-    # log root are polled to know when the command is actually running, and printed for diagnosis.
-    log_root = os.path.join(tempfile.gettempdir(), "pi-bg-tasks")
+    """What the model was told, read from the session transcript rather than from the terminal."""
+    marker = "SMOKE_BG_TASK"
+    subprocess.run(["pkill", "-f", marker], capture_output=True)
 
-    def alive(marker: str):
+    def alive():
         out = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
         return [pid for pid in out.stdout.split() if pid != str(os.getpid())]
 
-    def logs_since(started: float):
-        found = []
-        for dirpath, _, files in os.walk(log_root):
-            for name in files:
-                path = os.path.join(dirpath, name)
-                try:
-                    if os.path.getmtime(path) >= started:
-                        found.append(path)
-                except OSError:
-                    pass
-        return found
-
-    def attempt(marker: str, prompt: str, patience: float):
-        """Send the prompt, then poll for the detached process and its log instead of guessing a wait."""
-        subprocess.run(["pkill", "-f", marker], capture_output=True)
-        started = time.time()
-        pi.keys(prompt, 2.0)
-        running: list[str] = []
-        logs: list[str] = []
-        while time.time() - started < patience:
-            running, logs = alive(marker), logs_since(started)
-            if running and logs:
-                break
-            time.sleep(1.0)
-        return running, logs
-
-    # One attempt, worded so the model leaves `background` alone. If it does not, the transcript dump
-    # below shows exactly what it passed.
-    marker = "SMOKE_BG_TASK"
-    running, logs = attempt(
-        marker,
+    pi.keys(
         'Call the bash tool with exactly these arguments and nothing else: '
         '{"command": "sleep 40 && echo SMOKE_BG_TASK"}. Do not set background or run_in_background.',
-        90.0,
+        3.0,
     )
+    session, task_id, bash_args, notice = "", {}, {}, ""
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        session = newest_session(os.getcwd())
+        calls, results, _ = transcript_facts(session)
+        for name, args in calls:
+            if name == "bash" and marker in str(args.get("command", "")):
+                bash_args = args
+        for text in results:
+            found = re.search(r"task id (bg-\d+)", text)
+            if found and "log file" in text:
+                task_id, notice = found.group(1), text
+                break
+        if task_id:
+            break
+        time.sleep(1.0)
+    observed = alive()
+    target = task_id or "bg-1"
     pi.keys("/bg list", 2.0)
-    # The task id is whatever this session's newest task is; the UI says, not the filesystem.
-    ids = [int(match) for match in re.findall(r"bg-(\d+)", pi.screen())]
-    task_id = f"bg-{max(ids)}" if ids else "bg-1"
-    print("[task] task id from the UI:", task_id)
-    pi.keys(f"/bg status {task_id}", 2.0)
-    pi.keys(f"/bg kill {task_id}", 4.0)
-    pi.keys("/exit", 2.0)
-    left = set(alive(marker))
-    stopped = [pid for pid in running if pid in left]
-    screen = pi.screen()
-    flat = " ".join(screen.split())
-    packed = "".join(flat.split())
-    # What the terminal shows is the contract; process-table facts are printed for diagnosis only,
-    # because whether a model leaves `background` unset and when it starts the process are not stable.
+    pi.keys("/bg status " + target, 2.0)
+    pi.keys("/bg kill " + target, 5.0)
+    left = alive()
+    pi.keys("/exit", 3.0)
+
+    calls, results, custom = transcript_facts(session)
+    used_bg_tools = [name for name, _ in calls if str(name).startswith("bg_")]
+    raw = pi.screen()
+    print("[task] session:", session)
+    print("[task] task id from the tool result:", task_id)
+    print("[task] bash arguments as the model sent them:", json.dumps(bash_args))
+    print("[task] tool calls:", [name for name, _ in calls])
+    print("[task] processes seen while running:", observed, "still alive after /bg kill:", left)
+    print("[task] status blocks in the transcript:", custom)
     checks = [
-        ("task id shown in the UI", bool(ids) and task_id in packed),
-        ("log path shown in the UI", "pi-bg-tasks/" in packed and f"{task_id}.log" in packed),
-        ("the task was listed as running", re.search(rf"{task_id}\S{{0,16}}running", packed) is not None),
-        ("/bg kill reported it", "stop requested" in flat.lower() or "stopped" in flat.lower()),
+        ("the model left background alone", "background" not in bash_args),
+        ("the tool result carried a task id", task_id != ""),
+        ("and named the log file", "log file" in notice and "pi-bg-tasks/" in notice),
+        ("the model acted on it with a bg_* tool", bool(used_bg_tools)),
+        ("/bg kill stopped the command", bool(observed) and not left),
     ]
-    if running:
-        # Only checked when the command was actually observed running before the stop.
-        checks.append(("/bg kill stopped the observed process", not stopped))
-    print("[task] processes matching the command:", running, "still alive after kill:", stopped)
-    print("[task] logs created:", logs[:3])
-    failed = report("task", checks, problems_in(screen))
+    failed = report("task", checks, problems_in(raw))
     if failed:
-        print("--- tool calls from the session transcript ---")
-        print(transcript_calls("/tmp/bg-smoke"))
-        print("--- tail ---")
-        print(" ".join(screen.split())[-1200:])
+        print("--- transcript tool calls ---")
+        for name, args in calls:
+            print(name, json.dumps(args)[:200])
+        print("--- screen tail ---")
+        print(" ".join(raw.split())[-800:])
     return failed
 
 
-def transcript_calls(cwd: str):
-    """Tool calls of the newest session for `cwd`, to explain a scenario the model drove oddly."""
+def newest_session(cwd):
+    """The newest Pi session transcript for that working directory: what the model actually saw."""
     slug = "--" + cwd.strip("/").replace("/", "-") + "--"
     root = os.path.join(os.path.expanduser("~"), ".pi", "agent", "sessions", slug)
     if not os.path.isdir(root):
-        return f"no session directory for {cwd}"
-    files = sorted(os.path.join(root, name) for name in os.listdir(root) if name.endswith(".jsonl"))
-    if not files:
-        return "no sessions found"
-    lines = []
-    for line in open(files[-1], encoding="utf-8"):
+        return ""
+    files = [os.path.join(root, name) for name in os.listdir(root) if name.endswith(".jsonl")]
+    return max(files, key=os.path.getmtime) if files else ""
+
+
+def transcript_facts(path):
+    """Tool calls, tool results and status blocks recorded in one session transcript."""
+    calls, results, custom = [], [], []
+    if not path or not os.path.exists(path):
+        return calls, results, custom
+    for line in open(path, encoding="utf-8"):
         try:
-            entry = __import__("json").loads(line)
+            entry = json.loads(line)
         except ValueError:
             continue
         message = entry.get("message") or {}
-        if message.get("role") != "assistant":
-            continue
-        for part in message.get("content") or []:
-            if part.get("type") == "toolCall":
-                lines.append(f"{part.get('name')} {__import__('json').dumps(part.get('arguments'))[:200]}")
-    return "\n".join(lines) or "no tool calls"
-
+        if entry.get("type") == "custom_message" or entry.get("customType"):
+            custom.append(str(entry.get("customType") or message.get("customType")))
+        if message.get("role") == "assistant":
+            for part in message.get("content") or []:
+                if part.get("type") == "toolCall":
+                    calls.append((part.get("name"), part.get("arguments") or {}))
+        elif message.get("role") == "toolResult":
+            content = message.get("content")
+            results.append(
+                " ".join(part.get("text", "") for part in content) if isinstance(content, list) else str(content)
+            )
+    return calls, results, custom
 
 def main():
     argv = sys.argv[1:]

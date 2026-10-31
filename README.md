@@ -243,9 +243,10 @@ python3 scripts/tui-smoke.py --commands    # command and error paths, no model c
 python3 scripts/tui-smoke.py --with-task   # a real command moves to the background
 ```
 
-The first two TUI scenarios are deterministic. `--with-task` depends on a model leaving the
-`background` parameter alone, so it asserts what the terminal shows (the notice, the task id, the log
-path, `/bg list`, the result of `/bg kill`) and prints process-table and log-file facts for diagnosis.
+The first two TUI scenarios are deterministic. `--with-task` is driven by a model, so it reads what
+the model was actually told from the session transcript (the tool result carrying a task id and log
+path, the `bg_*` tools used afterwards) and confirms `/bg kill` stopped the process, printing the
+tool calls for diagnosis if anything is off.
 
 ## Prior art
 
