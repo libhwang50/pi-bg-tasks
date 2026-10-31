@@ -18,41 +18,12 @@ session until you interrupt it. Long commands are usually not blocking work: whi
 model could read files, write tests, or start the next command. Backgrounding is what those minutes
 become useful for.
 
-## Quick try
-
-```bash
-pi -e ./pi-bg-tasks            # one invocation
-```
-
-Real session (2s threshold for the demo):
-
-```
-> run the build
-bash { "command": "npm run build" }
-  (no output)
-
-  [command still running after 2s — moved to background, task id bg-1]
-  command: npm run build
-  log file: /tmp/pi-bg-tasks/<session>/bg-1.log
-  The command keeps running. Check it with bg_status / bg_output / bg_kill, and you will be told
-  when it finishes.
-
-  … the model does other work, or just answers you …
-
-  [pi-bg-tasks] Background task bg-1 completed (exit 0) after 1m12s.
-  command: npm run build
-  log file: /tmp/pi-bg-tasks/<session>/bg-1.log — read it with bg_output {"task_id": "bg-1"} …
-```
-
 ## Install
 
 ```bash
 pi install ./pi-bg-tasks     # personal (~/.pi/agent/settings.json)
 pi install -l ./pi-bg-tasks  # project (.pi/settings.json, after project trust)
 ```
-
-Or drop `~/.pi/agent/extensions/` symlink to this directory. `pi list` shows what is configured;
-`pi remove ./pi-bg-tasks` removes it.
 
 ## What it changes
 
@@ -70,7 +41,7 @@ Or drop `~/.pi/agent/extensions/` symlink to this directory. `pi list` shows wha
 Commands that finish before the threshold behave exactly as before, including the empty result text.
 Pi's own `run_in_background` parameter keeps working; this extension adds a second, automatic path.
 
-Ask for either direction explicitly:
+The model can also ask for either direction explicitly:
 
 ```jsonc
 // never move this one to the background, however long it takes
@@ -166,7 +137,8 @@ block lists every finished task (only *running* rows are trimmed, by `statusMaxT
 several test commands - share one message; the window opens at the first finish and later arrivals
 join it, so the wait stays bounded. `0` restores a report per task as it lands.
 
-A config file that still says `"report": "complete"` keeps working: it resolves to `settle` + wake
+`wakeOnComplete` replaces the `complete` mode in `report` in previous commits. A config file that
+still says `"report": "complete"` stays backward-compatible: it resolves to `settle` + wake
 and says so in a warning.
 
 ### Environment and flags
@@ -280,6 +252,10 @@ The idea is established in the Pi ecosystem: UniPi's watchdog, `@agimon-ai/doomp
 `pi-background-tasks`. This implementation takes the "wrap the built-in tool's operations" approach,
 adds configurable status delivery, and keeps the decision, format, and reporting logic pure and unit
 tested.
+
+## Generative AI disclosure
+
+This Pi extension was created by locally hosted Qwen3.8-Flash-Next.
 
 ## License
 
