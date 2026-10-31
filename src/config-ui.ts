@@ -86,8 +86,8 @@ const ROWS: readonly RowDef[] = [
 	},
 	{
 		id: "maxTasks",
-		label: "Max tasks per session",
-		description: "above this, commands stay in the foreground",
+		label: "Max running tasks",
+		description: "at once; finished tasks do not hold a slot",
 		kind: "number",
 		presets: [2, 4, 6, 12, 16, 24, 32],
 	},

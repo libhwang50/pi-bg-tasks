@@ -124,7 +124,7 @@ breaks startup.
 | `report` | `turn` \| `settle` \| `off` | when the model is told about tasks that are still running |
 | `wakeOnComplete` | bool | hand a finished result to the model by itself |
 | `reportRunning` | bool | include running tasks in status blocks |
-| `maxTasks` | number | concurrent tracked tasks; above it commands stay foreground |
+| `maxTasks` | number | concurrent *running* tasks; finished ones do not hold a slot, and `background: "now"` is still honoured past it |
 | `maxTaskSec` | number | hard lifetime cap per background task, `0` = no cap |
 | `keepOnShutdown` | bool | leave background processes alive when the session ends |
 | `keepForegroundLogs` | bool | keep logs of commands that finished in the foreground |

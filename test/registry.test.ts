@@ -120,6 +120,20 @@ test("requestKill asks the executor to stop and records why", () => {
 	assert.equal(registry.requestKill(task), false, "already terminal");
 });
 
+test("finished tasks stay listed but do not hold a background slot", () => {
+	const { registry } = makeRegistry();
+	const running = registry.create({ command: "npm run dev", cwd: "/tmp", source: "auto" });
+	const done = registry.create({ command: "npm test", cwd: "/tmp", source: "auto" });
+	registry.markDetached(done);
+	registry.finish(done, { status: "completed", exitCode: 0 });
+	assert.equal(registry.list().length, 2, "both stay inspectable");
+	assert.deepEqual(
+		registry.running().map((task) => task.id),
+		[running.id],
+	);
+	assert.equal(registry.countActive(), 1, "only the running one counts against the limit");
+});
+
 test("forget removes the task and its log; clearFinished keeps running tasks", () => {
 	const { registry } = makeRegistry();
 	const running = registry.create({ command: "watch", cwd: "/tmp", source: "auto" });

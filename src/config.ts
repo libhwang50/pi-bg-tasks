@@ -49,7 +49,11 @@ export interface BgConfig {
 	wakeOnComplete: boolean;
 	/** Include still-running tasks in status blocks. */
 	reportRunning: boolean;
-	/** Maximum concurrently tracked shell tasks. Above it, new commands run in the foreground. */
+	/**
+	 * Concurrent background tasks. A command that would be one more than this stays in the foreground;
+	 * finished tasks are kept for inspection but do not hold a slot, and an explicit
+	 * `background: "now"` is honoured past the limit.
+	 */
 	maxTasks: number;
 	/** Hard lifetime cap for backgrounded tasks, in seconds. 0 means no cap. */
 	maxTaskSec: number;

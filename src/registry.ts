@@ -225,8 +225,9 @@ export class TaskRegistry {
 		return this.#tasks.filter((task) => !isTerminal(task.status));
 	}
 
+	/** Tasks holding a background slot. Finished ones stay listed for inspection but do not count. */
 	countActive(): number {
-		return this.#tasks.length;
+		return this.running().length;
 	}
 
 	unreportedTerminal(): BgTask[] {

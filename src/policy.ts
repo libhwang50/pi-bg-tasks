@@ -49,7 +49,7 @@ export function decide(input: DecisionInput): Decision {
 	if (blocked !== undefined) return { directive: "never", reason: `matches neverBackground /${blocked}/` };
 	if (requested === "now") return { directive: "now", reason: "requested by the model" };
 	if (input.activeTasks >= config.maxTasks) {
-		return { directive: "never", reason: `task limit reached (${config.maxTasks})` };
+		return { directive: "never", reason: `task limit reached (${input.activeTasks} of ${config.maxTasks} running)` };
 	}
 	if (requested === "auto") {
 		// An explicit "auto" means "follow the normal policy", so a disabled threshold means foreground.

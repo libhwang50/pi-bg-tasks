@@ -118,6 +118,29 @@ test("a command that runs too long is detached and keeps its partial output", as
 	assert.equal(task.exitCode, 0);
 });
 
+test("the task limit counts running tasks, not finished ones", async () => {
+	const run = setup({ config: { backgroundAfterSec: 2, maxTasks: 1 } });
+	const finished = run.registry.create({ command: "make", cwd, source: "auto" });
+	run.registry.markDetached(finished);
+	run.registry.finish(finished, { status: "completed", exitCode: 0 });
+
+	// A task has already finished in this session, so the one slot is free.
+	const first = run.call({ command: "npm run build" });
+	await tick();
+	run.timers.advance(2000);
+	const detached = await first.promise;
+	assert.equal(detached.structuredContent?.backgrounded, true, "a finished task does not hold a slot");
+
+	// Now one task is running, which is the limit, so the next command waits in the foreground.
+	const second = run.call({ command: "npm test" });
+	await tick();
+	run.timers.advance(2000);
+	run.inner.finish(0);
+	const foreground = await second.promise;
+	assert.equal(foreground.structuredContent?.backgrounded, false, "the running command is what fills the limit");
+	assert.equal(run.inner.calls.length, 2, "both commands really ran");
+});
+
 test('background="now" detaches before the command has done anything', async () => {
 	const run = setup();
 	const call = run.call({ command: "npm run dev", background: "now" });

@@ -174,7 +174,7 @@ def scenario_settings(pi):
     pi.keys("/exit", 3.0)
     screen = pi.screen()
     flat = " ".join(screen.split())
-    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Max tasks per session"]
+    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Max running tasks"]
     checks = [
         ("Tab completed the subcommand", "/bg after " in flat),
         ("completed text ran as a command", "usage: /bg after" in flat),
