@@ -112,7 +112,7 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 		guidelines.push(
 			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, stop it with bg_kill." +
 				(config.wakeOnComplete
-					? " You are told when it finishes, so there is no need to wait for it."
+					? " You are told when it finishes, so there is no need to wait for it; tasks that finish together are reported in one message."
 					: " Nothing announces it when it ends, so check with bg_output before relying on the result."),
 		);
 	}

@@ -47,6 +47,12 @@ export interface BgConfig {
 	 * only hears about things that actually finished.
 	 */
 	wakeOnComplete: boolean;
+	/**
+	 * How long to gather finished tasks before reporting them, in milliseconds. Tasks that finish inside
+	 * one window are reported together, because the model acts on the set of results rather than on one
+	 * command at a time. 0 reports each task the moment it lands.
+	 */
+	batchWindowMs: number;
 	/** Include still-running tasks in status blocks. */
 	reportRunning: boolean;
 	/**
@@ -76,6 +82,7 @@ export const DEFAULT_CONFIG: BgConfig = {
 	backgroundAfterSec: 20,
 	report: "settle",
 	wakeOnComplete: true,
+	batchWindowMs: 1500,
 	reportRunning: true,
 	maxTasks: 8,
 	maxTaskSec: 0,
@@ -105,6 +112,7 @@ const NUMBER_FIELDS = [
 	"maxTaskSec",
 	"statusMaxTasks",
 	"statusTailBytes",
+	"batchWindowMs",
 ] as const;
 const BOOLEAN_FIELDS = [
 	"enabled",
@@ -263,6 +271,7 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 	numeric("PI_BG_MAX_TASKS", "maxTasks");
 	numeric("PI_BG_TASK_TIMEOUT_SEC", "maxTaskSec");
 	numeric("PI_BG_STATUS_TAIL_BYTES", "statusTailBytes");
+	numeric("PI_BG_BATCH_MS", "batchWindowMs");
 
 	const report = env.PI_BG_REPORT;
 	if (report !== undefined && report !== "") applyReportValue(report, values, warnings, `environment PI_BG_REPORT`);
@@ -300,6 +309,7 @@ export interface FlagValues {
 	afterSec?: number;
 	report?: string;
 	wake?: boolean;
+	batchMs?: number;
 }
 
 /** Command-line overrides from flags this extension registers. */
@@ -313,6 +323,10 @@ export function flagLayer(flags: FlagValues): ConfigLayer {
 	}
 	if (flags.report !== undefined) applyReportValue(flags.report, values, warnings, "flag --bg-report");
 	if (flags.wake !== undefined) values.wakeOnComplete = flags.wake;
+	if (flags.batchMs !== undefined) {
+		if (Number.isFinite(flags.batchMs) && flags.batchMs >= 0) values.batchWindowMs = flags.batchMs;
+		else warnings.push("flag --bg-batch-ms: expected a number >= 0, ignored.");
+	}
 	return { source: "command line", values: values as Partial<BgConfig>, warnings };
 }
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { backgroundNotice, completionNotice, formatDuration, oneLine, statusBlock, widgetLines } from "../src/format.ts";
+import { backgroundNotice, completionNotice, completionReport, formatDuration, oneLine, statusBlock, widgetLines } from "../src/format.ts";
 import { TaskRegistry, type BgTask } from "../src/registry.ts";
 
 function registry(): TaskRegistry {
@@ -70,8 +70,55 @@ test("the status block obeys its own size limits", () => {
 		now: Date.now(),
 	});
 	assert.equal((text.match(/cmd \d/g) ?? []).length, 2);
-	assert.match(text, /3 more tasks omitted/);
+	assert.match(text, /3 running tasks omitted/);
 	assert.equal(text.includes("last output"), false);
+});
+
+test("finished tasks are never trimmed out of a status block", () => {
+	const store = registry();
+	const finished: BgTask[] = [];
+	for (let i = 0; i < 4; i += 1) {
+		const task = makeTask(store, `built ${i}`);
+		store.finish(task, { status: "completed", exitCode: 0 });
+		finished.push(task);
+	}
+	const running = [makeTask(store, "still going 0"), makeTask(store, "still going 1"), makeTask(store, "still going 2")];
+	const text = statusBlock({
+		tasks: [...running, ...finished],
+		config: { ...DEFAULT_CONFIG, statusMaxTasks: 1 },
+		registry: store,
+		now: Date.now(),
+	});
+	for (let i = 0; i < 4; i += 1) {
+		assert.match(text, new RegExp(`built ${i}`), "every finished task is listed");
+	}
+	assert.match(text, /still going 0/, "and one running row, the newest of them");
+	assert.doesNotMatch(text, /still going 2/, "running rows are the ones kept short");
+	assert.match(text, /2 running tasks omitted/);
+});
+
+test("one finished task keeps its own notice, several become one batched report", () => {
+	const store = registry();
+	const solo = makeTask(store, "npm test");
+	store.finish(solo, { status: "completed", exitCode: 0 });
+	assert.match(completionReport([solo], Date.now() + 30_000), /Background task bg-1 completed/);
+
+	const build = makeTask(store, "npm run build");
+	const tests = makeTask(store, "npm test");
+	const make = makeTask(store, "make -j8");
+	const batch = [build, tests, make];
+	store.finish(build, { status: "completed", exitCode: 0 });
+	store.finish(tests, { status: "failed", exitCode: 2 });
+	store.finish(make, { status: "killed", note: "stopped by the user" });
+	const text = completionReport(batch, Date.now() + 40_000);
+	assert.match(text, /3 background tasks finished since the last report/);
+	for (const id of ["bg-2", "bg-3", "bg-4"]) {
+		assert.ok(text.includes(id), `the report names ${id}`);
+	}
+	assert.match(text, /bg-3 failed exit=2/);
+	assert.ok(text.includes(make.outputPath), "and names where each log is");
+	assert.match(text, /passing any id above/);
+	assert.equal(completionReport([], Date.now()), "");
 });
 
 test("notices carry the task id, the log path, and no invented result", () => {

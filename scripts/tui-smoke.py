@@ -174,13 +174,13 @@ def scenario_settings(pi):
     pi.keys("/exit", 3.0)
     screen = pi.screen()
     flat = " ".join(screen.split())
-    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Max running tasks"]
+    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Batch finished tasks (ms)", "Max running tasks"]
     checks = [
         ("Tab completed the subcommand", "/bg after " in flat),
         ("completed text ran as a command", "usage: /bg after" in flat),
         ("settings panel rows", all(row in flat for row in rows)),
         ("row values shown", "true" in flat and re.search(r"Background after \(s\)\s+20", flat) is not None),
-        ("row count shown", "(1/15)" in flat),
+        ("row count shown", "(1/16)" in flat),
         ("cycled value stuck after reopen", re.search(r"Background after \(s\)\s+5", flat) is not None),
         ("change is reported", "changed for this session: backgroundAfterSec" in flat),
     ]
@@ -372,11 +372,72 @@ def scenario_wake(pi):
     return result
 
 
+def scenario_batch(pi):
+    """Commands that finish together come back as one report naming all of them."""
+    marker = "SMOKE_BATCH_TASK"
+    subprocess.run(["pkill", "-f", marker], capture_output=True)
+    pi.keys(
+        "Call the bash tool twice, in one go: first with "
+        '{"command": "sleep 6 && echo SMOKE_BATCH_TASK one", "background": "now"}, then with '
+        '{"command": "sleep 6 && echo SMOKE_BATCH_TASK two", "background": "now"}. '
+        "Then answer done, and wait for nothing else.",
+        3.0,
+    )
+
+    session, ids = "", []
+    deadline = time.time() + 150
+    while time.time() < deadline and len(ids) < 2:
+        session = newest_session(os.getcwd())
+        ids = []
+        for kind, text in transcript_order(session):
+            if kind != "toolResult":
+                continue
+            for found in re.finditer(r"task id (bg-\d+)", text):
+                if found.group(1) not in ids:
+                    ids.append(found.group(1))
+        if len(ids) >= 2:
+            break
+        time.sleep(1.0)
+
+    # Both commands end at about the same time. One window should cover both of them.
+    entries, batch_at, grouped, solo = [], -1, [], []
+    while time.time() < deadline + 120:
+        entries = transcript_order(session)
+        grouped = [i for i, (_, text) in enumerate(entries) if "since the last report" in text]
+        solo = [i for i, (_, text) in enumerate(entries) if re.search(r"Background task bg-\d+ completed", text)]
+        for index in grouped:
+            if all(task_id in entries[index][1] for task_id in ids):
+                batch_at = index
+                break
+        if batch_at >= 0:
+            break
+        time.sleep(2.0)
+    pi.keys("/exit", 3.0)
+    print("[batch] session:", session)
+    print("[batch] tasks:", ids, "grouped reports:", len(grouped), "single notices:", len(solo))
+    checks = [
+        ("both commands went to the background", len(ids) >= 2),
+        ("one report named both of them", batch_at >= 0),
+        ("nothing was reported on its own", len(grouped) == 1 and not solo),
+    ]
+    result = report("batch", checks, problems_in(pi.screen()))
+    if result:
+        for index in grouped or solo:
+            print(f"entry: {' '.join(entries[index][1].split())[:300]!r}")
+    return result
+
+
 def main():
     argv = sys.argv[1:]
-    scenario_flags = ("--settings", "--with-task", "--commands", "--wake")
+    scenario_flags = ("--settings", "--with-task", "--commands", "--wake", "--batch")
     chosen = [flag for flag in scenario_flags if flag in argv]
-    chosen_name = {"--settings": "settings", "--with-task": "task", "--commands": "commands", "--wake": "wake"}[chosen[0]]
+    chosen_name = {
+        "--settings": "settings",
+        "--with-task": "task",
+        "--commands": "commands",
+        "--wake": "wake",
+        "--batch": "batch",
+    }[chosen[0]]
     scenario = chosen_name
     # Run in a private empty directory: its session slug is unique, so reading "the newest session for
     # this working directory" can never pick up a session that is not ours.
@@ -395,8 +456,20 @@ def main():
         os.environ["PI_BG_AFTER_SEC"] = "3"
         os.environ["PI_BG_REPORT"] = "off"
         os.environ["PI_BG_WAKE"] = "on"
+    if scenario == "batch":
+        # Two commands finish together; the window is wide enough to cover a slow model.
+        os.environ["PI_BG_AFTER_SEC"] = "3"
+        os.environ["PI_BG_REPORT"] = "off"
+        os.environ["PI_BG_WAKE"] = "on"
+        os.environ["PI_BG_BATCH_MS"] = "4000"
     pi.start()
-    handlers = {"commands": scenario_commands, "settings": scenario_settings, "task": scenario_task, "wake": scenario_wake}
+    handlers = {
+        "commands": scenario_commands,
+        "settings": scenario_settings,
+        "task": scenario_task,
+        "wake": scenario_wake,
+        "batch": scenario_batch,
+    }
     failed = handlers[scenario](pi)
     pi.stop()
     sys.exit(1 if failed else 0)

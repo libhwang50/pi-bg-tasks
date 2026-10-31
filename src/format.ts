@@ -70,7 +70,7 @@ export interface StatusBlockOptions {
 	now: number;
 }
 
-/** Model-facing status block. Kept short so it is cheap to repeat. */
+/** Model-facing status block. Finished tasks are all listed; running rows are the ones kept short. */
 export function statusBlock(options: StatusBlockOptions): string {
 	const { config, registry, now } = options;
 	const lines: string[] = [];
@@ -83,17 +83,22 @@ export function statusBlock(options: StatusBlockOptions): string {
 		`[pi-bg-tasks] Background shell tasks${summary.length > 0 ? `: ${summary.join(", ")}` : ""}. ` +
 			`This is a system note about commands still owned by this session.`,
 	);
-	const shown = options.tasks.slice(0, Math.max(1, config.statusMaxTasks));
-	for (const task of shown) {
+	// Finished ones are the batch the model has to act on, so none of them are omitted.
+	for (const task of finished) {
 		lines.push(taskLine(task, now));
-		if (!isTerminal(task.status) && config.statusTailBytes > 0) {
+		lines.push(`  log: ${task.outputPath}`);
+	}
+	const maxRows = Math.max(1, config.statusMaxTasks);
+	for (const task of running.slice(0, maxRows)) {
+		lines.push(taskLine(task, now));
+		if (config.statusTailBytes > 0) {
 			const tail = oneLine(registry.readTail(task, config.statusTailBytes).text, 200);
 			if (tail.length > 0) lines.push(`  last output: ${tail}`);
 		}
 		lines.push(`  log: ${task.outputPath}`);
 	}
-	if (options.tasks.length > shown.length) {
-		lines.push(`(${options.tasks.length - shown.length} more tasks omitted; use bg_status to list them.)`);
+	if (running.length > maxRows) {
+		lines.push(`(${running.length - maxRows} running tasks omitted; use bg_status to list them.)`);
 	}
 	lines.push(
 		"Use bg_output to read a log and bg_kill to stop a task. " +
@@ -131,6 +136,29 @@ export function completionNotice(task: BgTask, now: number): string {
 	if (task.note) lines.push(`note: ${task.note}`);
 	lines.push(`log file: ${task.outputPath} — read it with bg_output {"task_id": "${task.id}"}, then continue.`);
 	lines.push("Do not re-run the command unless its result was wrong.");
+	return lines.join("\n");
+}
+
+/**
+ * One report for every task that reached a terminal state since the previous report. A single result
+ * keeps its own notice; several results are gathered into one block, because the model acts on the
+ * set, not on one command at a time.
+ */
+export function completionReport(tasks: readonly BgTask[], now: number): string {
+	if (tasks.length === 0) return "";
+	const [only] = tasks;
+	if (tasks.length === 1 && only) return completionNotice(only, now);
+	const lines = [
+		`[pi-bg-tasks] ${tasks.length} background tasks finished since the last report. This note covers all of them:`,
+	];
+	for (const task of tasks) {
+		lines.push(taskLine(task, now));
+		lines.push(`  log: ${task.outputPath}`);
+	}
+	lines.push(
+		'Read one with bg_output {"task_id": "..."}, passing any id above, then continue. ' +
+			"Do not re-run a command unless its result was wrong.",
+	);
 	return lines.join("\n");
 }
 

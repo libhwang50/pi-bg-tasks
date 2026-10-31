@@ -46,6 +46,11 @@ function flagValues(pi: ExtensionAPI): FlagValues {
 	if (typeof report === "string" && report.length > 0) flags.report = report;
 	if (pi.getFlag("bg-wake") === true) flags.wake = true;
 	if (pi.getFlag("bg-no-wake") === true) flags.wake = false;
+	const batch = pi.getFlag("bg-batch-ms");
+	if (typeof batch === "string" && batch.length > 0) {
+		const parsed = Number(batch);
+		flags.batchMs = Number.isFinite(parsed) ? parsed : Number.NaN;
+	}
 	return flags;
 }
 
@@ -112,6 +117,10 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.registerFlag("bg-wake", { type: "boolean", description: "Wake the model with a result when a background task finishes." });
 	pi.registerFlag("bg-no-wake", { type: "boolean", description: "Do not wake the model when a background task finishes." });
+	pi.registerFlag("bg-batch-ms", {
+		type: "string",
+		description: "Milliseconds spent gathering finished tasks into one report (0 reports each task as it lands).",
+	});
 
 	// Flags are not available while the extension loads, so the first pass ignores them and is redone
 	// on session_start. Tool descriptions are refreshed then as well.
@@ -122,6 +131,7 @@ export default function (pi: ExtensionAPI): void {
 	let reporter = new StatusReporter({ getRegistry: () => currentRegistry(), getConfig: () => config });
 	let lastCtx: ExtensionContext | undefined;
 	let unsubscribeSettled: (() => void) | undefined;
+	let wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/** Tools and the reporter ask for the registry instead of capturing one, so /new and /resume work. */
 	function currentRegistry(): TaskRegistry {
@@ -162,6 +172,35 @@ export default function (pi: ExtensionAPI): void {
 		);
 }
 
+	function cancelWakeFlush(): void {
+		if (wakeTimer === undefined) return;
+		clearTimeout(wakeTimer);
+		wakeTimer = undefined;
+	}
+
+	/** One message for everything that has finished since the last one, then nothing is pending. */
+	function flushWake(): void {
+		cancelWakeFlush();
+		const ctx = lastCtx;
+		if (!ctx || !config.wakeOnComplete || !conversationalMode(ctx)) return;
+		const draft = reporter.wakeBatch();
+		if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
+	}
+
+	/**
+	 * A finished task starts a short window instead of sending at once: commands that finish together - a
+	 * build fan-out, several tests - are acted on as one set, so they are reported as one set. Later
+	 * arrivals join the open window rather than reopening it, which keeps the wait bounded.
+	 */
+	function scheduleWakeFlush(): void {
+		if (config.batchWindowMs <= 0) {
+			flushWake();
+			return;
+		}
+		if (wakeTimer !== undefined) return;
+		wakeTimer = setTimeout(flushWake, config.batchWindowMs);
+	}
+
 	function bindRegistryEvents(target: TaskRegistry): void {
 		unsubscribeSettled?.();
 		unsubscribeSettled = target.onSettled((task: BgTask) => {
@@ -175,12 +214,9 @@ export default function (pi: ExtensionAPI): void {
 					task.status === "completed" ? "info" : "warning",
 				);
 			}
-			// Wake-up: the result goes into Pi's follow-up queue, so it reaches the model once its turn
-			// has ended and settled, or starts a turn when it is already idle.
-			if (config.wakeOnComplete && ctx && conversationalMode(ctx)) {
-				const draft = reporter.wakeDraft(task);
-				if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
-			}
+			// Wake-up: the results go into Pi's follow-up queue, so they reach the model once its turn has
+			// ended and settled, or start a turn when it is already idle.
+			if (config.wakeOnComplete && ctx && conversationalMode(ctx)) scheduleWakeFlush();
 		});
 	}
 
@@ -216,6 +252,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 		unsubscribeSettled?.();
 		unsubscribeSettled = undefined;
+		cancelWakeFlush();
 		ctx.ui.setWidget(WIDGET_KEY, undefined);
 		ctx.ui.setStatus(STATUS_KEY, undefined);
 	});

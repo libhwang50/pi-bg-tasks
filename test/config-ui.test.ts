@@ -21,6 +21,7 @@ test("every editable setting has a row, in the order the panel shows them", () =
 			"backgroundAfterSec",
 			"report",
 			"wakeOnComplete",
+			"batchWindowMs",
 			"reportRunning",
 			"maxTasks",
 			"maxTaskSec",

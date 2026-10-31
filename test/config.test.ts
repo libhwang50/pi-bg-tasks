@@ -34,6 +34,15 @@ test('the removed "complete" mode becomes settle with wake, and says so', () => 
 	assert.match(env.warnings[0] ?? "", /PI_BG_REPORT/);
 });
 
+test("finished tasks are gathered into one report for a bounded window", () => {
+	assert.ok(DEFAULT_CONFIG.batchWindowMs > 0, "near-simultaneous finishes share a message by default");
+	assert.deepEqual(parseConfigValues({ batchWindowMs: 0 }, "unit").values, { batchWindowMs: 0 });
+	assert.deepEqual(envLayer({ PI_BG_BATCH_MS: "2500" }).values, { batchWindowMs: 2500 });
+	assert.deepEqual(flagLayer({ batchMs: 0 }).values, { batchWindowMs: 0 });
+	assert.equal(parseConfigValues({ batchWindowMs: "soon" }, "unit").warnings.length, 1);
+	assert.equal(flagLayer({ batchMs: Number.NaN }).warnings.length, 1);
+});
+
 test("bad values are reported and ignored instead of failing startup", () => {
 	const layer = parseConfigValues(
 		{ report: "every-turn", backgroundAfterSec: -5, enabled: "yes", ui: false, nope: 1 },

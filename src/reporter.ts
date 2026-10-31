@@ -12,7 +12,7 @@
 
 import type { BgConfig } from "./config.ts";
 import { isTerminal, type BgTask, type TaskRegistry } from "./registry.ts";
-import { completionNotice, statusBlock } from "./format.ts";
+import { completionReport, statusBlock } from "./format.ts";
 
 export const STATUS_MESSAGE_TYPE = "bg-tasks";
 
@@ -40,6 +40,7 @@ export class StatusReporter {
 	#getConfig: () => BgConfig;
 	#maxContinuations: number;
 	#continuations = 0;
+	#runningAtSettle = false;
 
 	constructor(deps: ReporterDeps) {
 		this.#getRegistry = deps.getRegistry;
@@ -50,6 +51,9 @@ export class StatusReporter {
 	/** Called at agent_start so one run cannot keep asking for continuations forever. */
 	beginRun(): void {
 		this.#continuations = 0;
+		// Pi can evaluate the end of a response more than once; the running-task list must not be
+		// repeated within the same run because of that.
+		this.#runningAtSettle = false;
 	}
 
 	/** Detached tasks only, newest first. */
@@ -74,7 +78,7 @@ export class StatusReporter {
 		const now = this.#getRegistry().now();
 		return {
 			customType: STATUS_MESSAGE_TYPE,
-			content: tasks.map((task) => completionNotice(task, now)).join("\n\n"),
+			content: completionReport(tasks, now),
 			display: true,
 			details: { taskIds: tasks.map((task) => task.id), statuses: tasks.map((task) => task.status), terminal: true },
 		};
@@ -125,20 +129,29 @@ export class StatusReporter {
 				this.#continuations += 1;
 			}
 		}
-		if (running.length > 0 && config.reportRunning && drafts.length === 0) {
+		if (running.length > 0 && config.reportRunning && drafts.length === 0 && !this.#runningAtSettle) {
 			const status = this.#statusDraft(running, false);
-			if (status) drafts.push(status);
+			if (status) {
+				drafts.push(status);
+				this.#runningAtSettle = true;
+			}
 		}
 		return { drafts, requestContinue };
 	}
 
-	/** Wake-up: the notice for one finished task, handed over as soon as it lands. */
-	wakeDraft(task: BgTask): ReportDraft | undefined {
+	/**
+	 * Wake-up: one report covering every detached task that finished since the last one was sent. The
+	 * caller decides when to ask for it - a short window after a task lands, so that commands finishing
+	 * at roughly the same time share a message.
+	 */
+	wakeBatch(): ReportDraft | undefined {
 		const config = this.#getConfig();
 		if (!config.enabled || !config.wakeOnComplete) return undefined;
-		if (!isTerminal(task.status) || task.detachedAt === null) return undefined;
-		const draft = this.#noticeDraft([task]);
-		if (draft) this.#getRegistry().markReported([task]);
+		const registry = this.#getRegistry();
+		const batch = registry.unreportedTerminal();
+		if (batch.length === 0) return undefined;
+		const draft = this.#noticeDraft(batch);
+		if (draft) registry.markReported(batch);
 		return draft;
 	}
 }

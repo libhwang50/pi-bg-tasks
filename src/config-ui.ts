@@ -79,6 +79,13 @@ const ROWS: readonly RowDef[] = [
 		kind: "bool",
 	},
 	{
+		id: "batchWindowMs",
+		label: "Batch finished tasks (ms)",
+		description: "gather tasks that finish together into one report, 0 = report each as it lands",
+		kind: "number",
+		presets: [0, 500, 1500, 3000, 6000, 15000],
+	},
+	{
 		id: "reportRunning",
 		label: "Show running tasks",
 		description: "include still-running tasks in status blocks",
@@ -100,8 +107,8 @@ const ROWS: readonly RowDef[] = [
 	},
 	{
 		id: "statusMaxTasks",
-		label: "Tasks per status block",
-		description: "longer lists are trimmed to the newest",
+		label: "Running rows per status block",
+		description: "finished tasks are always all listed; running rows are trimmed",
 		kind: "number",
 		presets: [3, 5, 10, 16, 32],
 	},

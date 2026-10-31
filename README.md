@@ -110,6 +110,7 @@ breaks startup.
   "backgroundAfterSec": 45,
   "report": "turn",
   "wakeOnComplete": true,
+  "batchWindowMs": 2000,
   "maxTasks": 6,
   "maxTaskSec": 1800,
   "statusTailBytes": 600,
@@ -123,12 +124,13 @@ breaks startup.
 | `backgroundAfterSec` | number | seconds before detaching; `0` disables automatic backgrounding |
 | `report` | `turn` \| `settle` \| `off` | when the model is told about tasks that are still running |
 | `wakeOnComplete` | bool | hand a finished result to the model by itself |
+| `batchWindowMs` | number | ms spent gathering finished tasks into one report; `0` reports each as it lands |
 | `reportRunning` | bool | include running tasks in status blocks |
 | `maxTasks` | number | concurrent *running* tasks; finished ones do not hold a slot, and `background: "now"` is still honoured past it |
 | `maxTaskSec` | number | hard lifetime cap per background task, `0` = no cap |
 | `keepOnShutdown` | bool | leave background processes alive when the session ends |
 | `keepForegroundLogs` | bool | keep logs of commands that finished in the foreground |
-| `statusMaxTasks` | number | tasks listed per status block |
+| `statusMaxTasks` | number | running rows per status block; finished tasks are always all listed |
 | `statusTailBytes` | number | bytes of log tail per task in a status block, `0` = none |
 | `neverBackground` | string[] | regex sources matched against the command; the last layer that sets it wins |
 | `ui` | bool | TUI widget and notifications |
@@ -157,20 +159,28 @@ command actually finishes. In one-shot modes (`-p`, `--mode json`) there is no l
 `turn` still injects into that run, while wake and settle notices go to stderr so stdout stays
 machine-readable.
 
+**Every path reports the whole set, not one task at a time.** A report always covers everything that
+finished since the previous one: three results arrive as one message naming all three, and a status
+block lists every finished task (only *running* rows are trimmed, by `statusMaxTasks`). For wake-up,
+`batchWindowMs` is how long a finished task waits so near-simultaneous finishes - a build fan-out,
+several test commands - share one message; the window opens at the first finish and later arrivals
+join it, so the wait stays bounded. `0` restores a report per task as it lands.
+
 A config file that still says `"report": "complete"` keeps working: it resolves to `settle` + wake
 and says so in a warning.
 
 ### Environment and flags
 
 ```bash
-PI_BG_AFTER_SEC=45 PI_BG_REPORT=turn PI_BG_WAKE=off pi
-pi --bg-after 45 --bg-report turn --bg-no-wake --bg-off
+PI_BG_AFTER_SEC=45 PI_BG_REPORT=turn PI_BG_WAKE=off PI_BG_BATCH_MS=0 pi
+pi --bg-after 45 --bg-report turn --bg-no-wake --bg-batch-ms 0 --bg-off
 ```
 
-`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT`, `PI_BG_WAKE`, `PI_BG_MAX_TASKS`,
+`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT`, `PI_BG_WAKE`, `PI_BG_BATCH_MS`, `PI_BG_MAX_TASKS`,
 `PI_BG_TASK_TIMEOUT_SEC`, `PI_BG_STATUS_TAIL_BYTES`, `PI_BG_KEEP_ON_SHUTDOWN`, `PI_BG_REPORT_RUNNING`,
 `PI_BG_UI`, `PI_BG_NEVER` (comma-separated regex sources), `PI_BG_CONFIG_FILE`.
-Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`, `--bg-wake`, `--bg-no-wake`.
+Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`, `--bg-wake`, `--bg-no-wake`,
+`--bg-batch-ms <ms>`.
 
 ### In-session control
 
