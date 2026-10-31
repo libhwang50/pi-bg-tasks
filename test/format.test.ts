@@ -88,6 +88,19 @@ test("notices carry the task id, the log path, and no invented result", () => {
 	assert.match(done, /read it with bg_output/);
 });
 
+test("an immediate background says so instead of claiming it waited", () => {
+	const store = registry();
+	const asked = store.create({ command: "npm run dev", cwd: "/repo", source: "model" });
+	store.markDetached(asked);
+	const notice = backgroundNotice(asked, Date.now() + 1_000);
+	assert.match(notice, /started in background as asked, task id bg-1/);
+	assert.equal(notice.includes("still running after"), false);
+	assert.match(notice, /log file: .*bg-1\.log/);
+
+	const automatic = makeTask(store, "npm run build");
+	assert.match(backgroundNotice(automatic, Date.now() + 25_000), /still running after .* — moved to background/);
+});
+
 test("the widget shows running first and hides when there is nothing", () => {
 	const store = registry();
 	assert.deepEqual(widgetLines([], Date.now()), []);

@@ -160,7 +160,8 @@ Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`.
 
 ### In-session control
 
-`/bg` with no arguments lists tasks. Also:
+`/bg` with no arguments lists tasks. Tab completes subcommands and their arguments — task ids, sensible
+thresholds, report modes — each with a short description.
 
 ```
 /bg list            tasks of this session
@@ -171,8 +172,14 @@ Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report <mode>`.
 /bg on | off        automatic backgrounding for this session
 /bg after <sec>     threshold for this session (0 disables)
 /bg report <mode>   reporting for this session
-/bg config          effective settings and log directory
+/bg config          settings panel: arrows move, enter or space changes a value, esc closes
 ```
+
+`/bg config` is built from the same list component Pi's own `/settings` uses, so it behaves like a
+settings screen rather than a printed block: each row shows the current value, booleans and enums cycle,
+native presets are offered for numbers, and there is a read-only row pointing at the log directory.
+Changes apply to the running session; write them to the config file to keep them. In print and JSON
+modes the same rows are printed as text.
 
 In the TUI a widget above the editor lists running tasks and the status line shows `bg: N running`.
 Backgrounding and completion also raise notifications, so you can watch without asking.
@@ -187,6 +194,9 @@ index.ts          wiring only: flags, tools, events, /bg, widget
   src/registry.ts tasks + one log file per task, per session
   src/format.ts   pure text builders for notices, status blocks, widget
   src/reporter.ts what to tell the model, when, and never twice
+  src/config-ui.ts  the settings rows as plain data: order, choices, what a choice does
+  src/settings-panel.ts  draws those rows with Pi's settings-list component
+  src/completions.ts   /bg argument completion as plain data
   src/tools.ts    bg_status / bg_output / bg_wait / bg_kill
   src/bash-tool.ts the bash tool: Pi's definition, our operations and result rewrite
 ```
@@ -223,12 +233,19 @@ The unit tests use fake timers and a fake shell backend, so timing behaviour is 
 waiting: `test/exec.test.ts` covers the gate, `test/reporter.test.ts` covers who is told what and
 when, `test/policy.test.ts` the decision table, `test/registry.test.ts` log and tail handling.
 
-End-to-end smoke checks (need a working Pi install and a model):
+End-to-end smoke checks drive Pi's real UI in a pty (they need a working Pi install; two of them
+need a model):
 
 ```bash
 pi -e . --print -p "run sleep 30 && echo hi, then read the task"   # headless path
-python3 scripts/tui-smoke.py --with-task                            # interactive path
+python3 scripts/tui-smoke.py --settings    # settings panel, Tab completion
+python3 scripts/tui-smoke.py --commands    # command and error paths, no model calls
+python3 scripts/tui-smoke.py --with-task   # a real command moves to the background
 ```
+
+The first two TUI scenarios are deterministic. `--with-task` depends on a model leaving the
+`background` parameter alone, so it asserts what the terminal shows (the notice, the task id, the log
+path, `/bg list`, the result of `/bg kill`) and prints process-table and log-file facts for diagnosis.
 
 ## Prior art
 

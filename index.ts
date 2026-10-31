@@ -16,6 +16,9 @@ import { tmpdir } from "node:os";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import { REPORT_MODES, resolveConfig, type BgConfig, type FlagValues } from "./src/config.ts";
+import { reportMeaning } from "./src/config-ui.ts";
+import { openSettingsPanel, settingsText } from "./src/settings-panel.ts";
+import { BG_SUBCOMMANDS, completeArgs } from "./src/completions.ts";
 import { isTerminal, TaskRegistry, type BgTask } from "./src/registry.ts";
 import { StatusReporter, type ReportDraft } from "./src/reporter.ts";
 import { createBgTools } from "./src/tools.ts";
@@ -245,6 +248,16 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.registerCommand("bg", {
 		description: "Background shell tasks: list, inspect, stop, and change settings",
+		getArgumentCompletions: (argumentPrefix) => {
+			const items = completeArgs(argumentPrefix, {
+				config,
+				tasks: currentRegistry()
+					.list()
+					.filter((task) => task.detachedAt !== null)
+					.map((task) => ({ id: task.id, status: task.status, command: task.command })),
+			});
+			return items.length > 0 ? items : null;
+		},
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const parts = args.trim().length === 0 ? [] : args.trim().split(/\s+/);
@@ -339,7 +352,10 @@ export default function (pi: ExtensionAPI): void {
 				case "report": {
 					const mode = parts[1];
 					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
-						ctx.ui.notify(`usage: /bg report <${REPORT_MODES.join(" | ")}>`, "warning");
+						ctx.ui.notify(
+							`usage: /bg report <${REPORT_MODES.join(" | ")}> (${REPORT_MODES.map((name) => `${name}: ${reportMeaning(name)}`).join("; ")})`,
+							"warning",
+						);
 						return;
 					}
 					applyConfig({ ...config, report: mode as BgConfig["report"] });
@@ -347,15 +363,23 @@ export default function (pi: ExtensionAPI): void {
 					return;
 				}
 				case "config": {
-					show(
-						[
-							`enabled=${config.enabled} backgroundAfterSec=${config.backgroundAfterSec} report=${config.report}`,
-							`maxTasks=${config.maxTasks} maxTaskSec=${config.maxTaskSec} reportRunning=${config.reportRunning}`,
-							`keepOnShutdown=${config.keepOnShutdown} ui=${config.ui} neverBackground=${config.neverBackground.length}`,
-							`logs: ${tasks.dir}`,
-						],
-						"pi-bg-tasks settings for this session (shown above the editor)",
-					);
+					// Same component Pi's own settings screen uses, so the panel behaves like /settings:
+					// arrows move, enter or space changes a value, esc closes. Other modes get the same rows as text.
+					if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+						const result = await openSettingsPanel(ctx, {
+							getConfig: () => config,
+							onApply: (next) => applyConfig(next),
+							logDir: tasks.dir,
+						});
+						refreshUi();
+						const changed = result?.changed ?? [];
+						if (changed.length > 0) {
+							ctx.ui.notify(`changed for this session: ${changed.join(", ")} · set them in the config file to keep`, "info");
+						}
+						return;
+					}
+					const rows = settingsText(config, { logDir: tasks.dir });
+					ctx.ui.notify(["pi-bg-tasks settings for this session:", ...rows].join("\n"), "info");
 					return;
 				}
 				default: {
@@ -366,7 +390,7 @@ export default function (pi: ExtensionAPI): void {
 						return;
 					}
 					ctx.ui.notify(
-						"usage: /bg [list | <id> | status <id> | kill <id> | clear | on | off | after <s> | report <mode> | config]",
+						`usage: /bg ${BG_SUBCOMMANDS.map((sub) => sub.name).join(" | ")} | <id>  (tab completes arguments)`,
 						"info",
 					);
 				}

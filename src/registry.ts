@@ -162,6 +162,13 @@ export class TaskRegistry {
 	markDetached(task: BgTask): void {
 		if (task.detachedAt !== null) return;
 		task.detachedAt = this.#now();
+		// The tool result promises this path to the model, so it must exist even if the command never
+		// prints anything. Foreground commands stay lazy and leave no file behind.
+		try {
+			this.#fd(task);
+		} catch {
+			// An unwritable log must not stop the command from being detached.
+		}
 	}
 
 	finish(task: BgTask, patch: FinishPatch): void {

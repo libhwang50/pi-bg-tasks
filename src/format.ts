@@ -105,8 +105,13 @@ export function statusBlock(options: StatusBlockOptions): string {
 /** Notice appended to a tool result when the command was moved to the background. */
 export function backgroundNotice(task: BgTask, now: number): string {
 	const waited = ((task.detachedAt ?? now) - task.startedAt) / 1000;
+	// Only the explicit-request path skipped waiting, so it must not claim the command ran a while.
+	const head =
+		task.source === "model"
+			? `[command started in background as asked, task id ${task.id}]`
+			: `[command still running after ${formatDuration(waited)} — moved to background, task id ${task.id}]`;
 	return [
-		`[command still running after ${formatDuration(waited)} — moved to background, task id ${task.id}]`,
+		head,
 		`command: ${commandLabel(task.command)}`,
 		`log file: ${task.outputPath}`,
 		`The command keeps running without blocking. Check it with bg_status / bg_output / bg_wait / bg_kill, passing task id "${task.id}".`,

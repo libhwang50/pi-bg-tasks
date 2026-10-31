@@ -24,6 +24,18 @@ test("tasks get sequential ids and their own log file", () => {
 	assert.equal(a.status, "running");
 });
 
+test("a detached command's log file exists even if it never prints anything", () => {
+	const { registry, dir } = makeRegistry();
+	const silent = registry.create({ command: "sleep 40", cwd: "/tmp", source: "auto" });
+	assert.equal(existsSync(join(dir, "bg-1.log")), false, "a foreground command leaves nothing behind");
+	registry.markDetached(silent);
+	assert.ok(existsSync(silent.outputPath), "the path named in the tool result must be readable");
+	assert.equal(readFileSync(silent.outputPath, "utf8"), "");
+	const tail = registry.readTail(silent, 100);
+	assert.equal(tail.text, "");
+	assert.equal(tail.truncated, false);
+});
+
 test("ids can be addressed by full name, bare number, and unique suffix", () => {
 	const { registry } = makeRegistry();
 	const a = registry.create({ command: "one", cwd: "/tmp", source: "auto" });
