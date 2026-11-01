@@ -4,7 +4,7 @@
  */
 
 import { isTerminal, stripAnsi, type BgTask, type TaskRegistry, type TaskStatus } from "./registry.ts";
-import type { BgConfig } from "./config.ts";
+import type { BgConfig, ReportMode } from "./config.ts";
 
 export function formatDuration(seconds: number): string {
 	const total = Math.max(0, Math.round(seconds));
@@ -100,17 +100,18 @@ export function statusBlock(options: StatusBlockOptions): string {
 	if (running.length > maxRows) {
 		lines.push(`(${running.length - maxRows} running tasks omitted; use bg_status to list them.)`);
 	}
-	lines.push(
-		"Use bg_output to read a log and bg_kill to stop a task. " +
-			(options.config.wakeOnComplete
-				? "A finished task reports itself, so do not start a backgrounded command again."
-				: "Finished tasks stay quiet: check them with bg_status or bg_output."),
-	);
+	const finishGuidance =
+		config.reportComplete === "off"
+			? "Finished tasks stay quiet: check them with bg_status or bg_output."
+			: config.reportComplete === "turn"
+				? "Finished tasks report themselves at the end of a turn, so do not start a backgrounded command again."
+				: "A finished task reports itself, so do not start a backgrounded command again.";
+	lines.push("Use bg_output to read a log and bg_kill to stop a task. " + finishGuidance);
 	return lines.join("\n");
 }
 
 /** Notice appended to a tool result when the command was moved to the background. */
-export function backgroundNotice(task: BgTask, now: number, wake = true): string {
+export function backgroundNotice(task: BgTask, now: number, reportComplete: ReportMode = "settle"): string {
 	const waited = ((task.detachedAt ?? now) - task.startedAt) / 1000;
 	// Only the explicit-request path skipped waiting, so it must not claim the command ran a while.
 	const head =
@@ -122,7 +123,11 @@ export function backgroundNotice(task: BgTask, now: number, wake = true): string
 		`command: ${commandLabel(task.command)}`,
 		`log file: ${task.outputPath}`,
 		`The command keeps running without blocking. Check it with bg_status / bg_output / bg_kill, passing task id "${task.id}"${
-			wake ? "; its result will reach you when it finishes." : " — nothing will announce it when it ends."
+			reportComplete === "off"
+				? " — nothing will announce it when it ends."
+				: reportComplete === "turn"
+					? "; its result will be reported at the end of a turn."
+					: "; its result will reach you when it finishes."
 		}`,
 	].join("\n");
 }

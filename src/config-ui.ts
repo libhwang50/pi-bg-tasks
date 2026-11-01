@@ -31,6 +31,7 @@ export interface ApplyResult {
 }
 
 type RowKind = "bool" | "number" | "report";
+type ReportTarget = "running" | "complete";
 
 interface RowDef {
 	/** Config key this row edits. */
@@ -40,14 +41,20 @@ interface RowDef {
 	kind: RowKind;
 	/** Sensible choices for numeric rows; the value in use is always offered first. */
 	presets?: number[];
-	/** Overrides the description for the current value (used by the report row). */
+	/** Overrides the description for the current value (used by report rows). */
 	describe?: (config: BgConfig) => string;
 }
 
-const REPORT_MEANING: Record<ReportMode, string> = {
-	turn: "status inside the run, before the next model request",
-	settle: "status when the response ends, as a follow-up",
-	off: "nothing about running tasks, pull with bg_status",
+const RUNNING_MEANING: Record<ReportMode, string> = {
+	turn: "a status block inside the run, before the next model request",
+	settle: "a status block when the response ends, as a follow-up",
+	off: "nothing about running tasks; pull with bg_status",
+};
+
+const COMPLETE_MEANING: Record<ReportMode, string> = {
+	turn: "a result notice at the end of a turn, inside the current run",
+	settle: "a result notice when the response ends, waking a follow-up turn",
+	off: "nothing about finished tasks; pull with bg_status or bg_output",
 };
 
 /** Panel order. */
@@ -66,17 +73,18 @@ const ROWS: readonly RowDef[] = [
 		presets: [5, 10, 30, 45, 60, 120, 300, 0],
 	},
 	{
-		id: "report",
+		id: "reportRunning",
 		label: "Report running tasks",
 		description: "how the model hears about tasks that are still running",
 		kind: "report",
-		describe: (config) => REPORT_MEANING[config.report],
+		describe: (config) => RUNNING_MEANING[config.reportRunning],
 	},
 	{
-		id: "wakeOnComplete",
-		label: "Wake when a task ends",
-		description: "hand the result to the model as a follow-up turn once it has settled",
-		kind: "bool",
+		id: "reportComplete",
+		label: "Report finished tasks",
+		description: "how the model hears about tasks that have finished",
+		kind: "report",
+		describe: (config) => COMPLETE_MEANING[config.reportComplete],
 	},
 	{
 		id: "batchWindowMs",
@@ -84,12 +92,6 @@ const ROWS: readonly RowDef[] = [
 		description: "gather tasks that finish together into one report, 0 = report each as it lands",
 		kind: "number",
 		presets: [0, 500, 1500, 3000, 6000, 15000],
-	},
-	{
-		id: "reportRunning",
-		label: "Show running tasks",
-		description: "include still-running tasks in status blocks",
-		kind: "bool",
 	},
 	{
 		id: "maxTasks",
@@ -152,14 +154,15 @@ function numericChoices(row: RowDef, current: number): string[] {
 
 export function settingSpecs(config: BgConfig, info: SettingInfo): SettingSpec[] {
 	const specs: SettingSpec[] = ROWS.map((row) => {
+		const stored = config[row.id];
 		const currentValue =
-			row.kind === "bool" ? boolText(Boolean(config[row.id])) : row.kind === "report" ? String(config[row.id]) : String(config[row.id]);
+			row.kind === "bool" ? boolText(Boolean(stored)) : row.kind === "report" ? String(stored) : String(stored);
 		const values =
 			row.kind === "bool"
 				? ["true", "false"]
 				: row.kind === "report"
 					? [...REPORT_MODES]
-					: numericChoices(row, Number(config[row.id]));
+					: numericChoices(row, Number(stored));
 		return {
 			id: String(row.id),
 			label: row.label,
@@ -172,7 +175,7 @@ export function settingSpecs(config: BgConfig, info: SettingInfo): SettingSpec[]
 		{
 			id: "reset",
 			label: "Reset to defaults",
-			description: `defaults: after=${DEFAULT_CONFIG.backgroundAfterSec}s report=${DEFAULT_CONFIG.report} maxTasks=${DEFAULT_CONFIG.maxTasks}`,
+			description: `defaults: after=${DEFAULT_CONFIG.backgroundAfterSec}s reportRunning=${DEFAULT_CONFIG.reportRunning} reportComplete=${DEFAULT_CONFIG.reportComplete} maxTasks=${DEFAULT_CONFIG.maxTasks}`,
 			currentValue: "press enter",
 			values: ["press enter"],
 		},
@@ -212,7 +215,8 @@ export function applySetting(current: BgConfig, id: string, chosen: string): App
 	}
 	if (row.kind === "report") {
 		if (!(REPORT_MODES as readonly string[]).includes(chosen)) return undefined;
-		return { config: { ...current, report: chosen as ReportMode }, display: chosen, note: `report=${chosen}` };
+		const key = row.id as "reportRunning" | "reportComplete";
+		return { config: { ...current, [key]: chosen as ReportMode }, display: chosen, note: `${key}=${chosen}` };
 	}
 	const value = Number(chosen);
 	// Only plain non-negative integers: "", "0x10", "1e3" and friends are not values a row offers.
@@ -221,8 +225,8 @@ export function applySetting(current: BgConfig, id: string, chosen: string): App
 }
 
 /** What a report mode does, for the panel row and for argument completion. */
-export function reportMeaning(mode: ReportMode): string {
-	return REPORT_MEANING[mode];
+export function reportMeaning(mode: ReportMode, target: ReportTarget): string {
+	return target === "running" ? RUNNING_MEANING[mode] : COMPLETE_MEANING[mode];
 }
 
 /** Sensible choices for a numeric setting, starting with the value in use. */

@@ -134,9 +134,9 @@ def scenario_commands(pi):
     for cmd, wait in [
         ("/bg list", 1.2),
         ("/bg after 2", 1.0),
-        ("/bg report settle", 1.0),
-        ("/bg wake", 1.0),
-        ("/bg wake off", 1.0),
+        ("/bg report-running turn", 1.0),
+        ("/bg report-complete settle", 1.0),
+        ("/bg report-complete", 1.0),
         ("/bg kill bg-9", 1.0),
         ("/bg nonsense", 1.0),
     ]:
@@ -151,9 +151,10 @@ def scenario_commands(pi):
         ("widget/notify path", "background tasks" in flat.lower()),
         ("usage lists subcommands", "/bg list" in flat and "status" in flat and "config" in flat),
         ("unknown id is handled", "no task" in flat.lower()),
-        ("settings panel opened and closed cleanly", "Report running tasks" in flat),
-        ("wake usage is shown", "usage: /bg wake" in flat),
-        ("wake change is reported", "wake-up on completion off" in flat),
+        ("settings panel opened and closed cleanly", "Report running tasks" in flat and "Report finished tasks" in flat),
+        ("report-complete usage is shown", "usage: /bg report-complete" in flat),
+        ("report-running change is reported", 'running-task reporting set to "turn"' in flat),
+        ("report-complete change is reported", 'finished-task reporting set to "settle"' in flat),
     ]
     return report("commands", checks, problems_in(screen))
 
@@ -174,13 +175,13 @@ def scenario_settings(pi):
     pi.keys("/exit", 3.0)
     screen = pi.screen()
     flat = " ".join(screen.split())
-    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Wake when a task ends", "Batch finished tasks (ms)", "Max running tasks"]
+    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Report finished tasks", "Batch finished tasks (ms)", "Max running tasks"]
     checks = [
         ("Tab completed the subcommand", "/bg after " in flat),
         ("completed text ran as a command", "usage: /bg after" in flat),
         ("settings panel rows", all(row in flat for row in rows)),
         ("row values shown", "true" in flat and re.search(r"Background after \(s\)\s+20", flat) is not None),
-        ("row count shown", "(1/16)" in flat),
+        ("row count shown", "(1/15)" in flat),
         ("cycled value stuck after reopen", re.search(r"Background after \(s\)\s+5", flat) is not None),
         ("change is reported", "changed for this session: backgroundAfterSec" in flat),
     ]
@@ -454,13 +455,13 @@ def main():
     if scenario == "wake":
         # Nothing else may talk: only the wake-up path is under test here.
         os.environ["PI_BG_AFTER_SEC"] = "3"
-        os.environ["PI_BG_REPORT"] = "off"
-        os.environ["PI_BG_WAKE"] = "on"
+        os.environ["PI_BG_REPORT_RUNNING"] = "off"
+        os.environ["PI_BG_REPORT_COMPLETE"] = "settle"
     if scenario == "batch":
         # Two commands finish together; the window is wide enough to cover a slow model.
         os.environ["PI_BG_AFTER_SEC"] = "3"
-        os.environ["PI_BG_REPORT"] = "off"
-        os.environ["PI_BG_WAKE"] = "on"
+        os.environ["PI_BG_REPORT_RUNNING"] = "off"
+        os.environ["PI_BG_REPORT_COMPLETE"] = "settle"
         os.environ["PI_BG_BATCH_MS"] = "4000"
     pi.start()
     handlers = {

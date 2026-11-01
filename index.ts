@@ -44,6 +44,10 @@ function flagValues(pi: ExtensionAPI): FlagValues {
 	}
 	const report = pi.getFlag("bg-report");
 	if (typeof report === "string" && report.length > 0) flags.report = report;
+	const reportRunning = pi.getFlag("bg-report-running");
+	if (typeof reportRunning === "string" && reportRunning.length > 0) flags.reportRunning = reportRunning;
+	const reportComplete = pi.getFlag("bg-report-complete");
+	if (typeof reportComplete === "string" && reportComplete.length > 0) flags.reportComplete = reportComplete;
 	if (pi.getFlag("bg-wake") === true) flags.wake = true;
 	if (pi.getFlag("bg-no-wake") === true) flags.wake = false;
 	const batch = pi.getFlag("bg-batch-ms");
@@ -111,12 +115,21 @@ export default function (pi: ExtensionAPI): void {
 		type: "string",
 		description: "Seconds a bash command may run before it is moved to the background.",
 	});
-	pi.registerFlag("bg-report", {
+	pi.registerFlag("bg-report-running", {
 		type: "string",
 		description: `When running tasks are reported to the model: ${REPORT_MODES.join(" | ")}.`,
 	});
-	pi.registerFlag("bg-wake", { type: "boolean", description: "Wake the model with a result when a background task finishes." });
-	pi.registerFlag("bg-no-wake", { type: "boolean", description: "Do not wake the model when a background task finishes." });
+	pi.registerFlag("bg-report-complete", {
+		type: "string",
+		description: `When finished tasks are reported to the model: ${REPORT_MODES.join(" | ")}.`,
+	});
+	// Old names are still accepted so existing invocations keep working.
+	pi.registerFlag("bg-report", {
+		type: "string",
+		description: `Alias for --bg-report-running: ${REPORT_MODES.join(" | ")}.`,
+	});
+	pi.registerFlag("bg-wake", { type: "boolean", description: "Alias for --bg-report-complete settle (wake the model with a result when a task finishes)." });
+	pi.registerFlag("bg-no-wake", { type: "boolean", description: "Alias for --bg-report-complete off (do not report finished tasks)." });
 	pi.registerFlag("bg-batch-ms", {
 		type: "string",
 		description: "Milliseconds spent gathering finished tasks into one report (0 reports each task as it lands).",
@@ -182,7 +195,7 @@ export default function (pi: ExtensionAPI): void {
 	function flushWake(): void {
 		cancelWakeFlush();
 		const ctx = lastCtx;
-		if (!ctx || !config.wakeOnComplete || !conversationalMode(ctx)) return;
+		if (!ctx || config.reportComplete !== "settle" || !conversationalMode(ctx)) return;
 		const draft = reporter.wakeBatch();
 		if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
 	}
@@ -216,7 +229,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			// Wake-up: the results go into Pi's follow-up queue, so they reach the model once its turn has
 			// ended and settled, or start a turn when it is already idle.
-			if (config.wakeOnComplete && ctx && conversationalMode(ctx)) scheduleWakeFlush();
+			if (config.reportComplete === "settle" && ctx && conversationalMode(ctx)) scheduleWakeFlush();
 		});
 	}
 
@@ -268,7 +281,7 @@ export default function (pi: ExtensionAPI): void {
 		refreshUi();
 	});
 
-	// report = "turn": one status block per turn, before the next model request.
+	// report-running / report-complete = "turn": notices at the end of a turn, before the next request.
 	pi.on("turn_end", (event) => {
 		const drafts = reporter.turnDrafts();
 		if (drafts.length === 0) return;
@@ -282,6 +295,8 @@ export default function (pi: ExtensionAPI): void {
 		if (!conversationalMode(ctx)) return;
 		const report = reporter.settleReport({ canContinue: event.context.canContinue });
 		if (report.drafts.length === 0 && !report.requestContinue) return;
+		// The settle path has already delivered any finished results, so a pending wake flush is redundant.
+		cancelWakeFlush();
 		return {
 			entries: [...event.entries, ...report.drafts.map(toEntryDraft)],
 			continue: event.continue === true || report.requestContinue,
@@ -391,30 +406,58 @@ export default function (pi: ExtensionAPI): void {
 					ctx.ui.notify(`commands are backgrounded after ${value}s in this session`, "info");
 					return;
 				}
-				case "wake": {
-					const value = parts[1];
-					if (value !== "on" && value !== "off") {
-						ctx.ui.notify(
-							"usage: /bg wake <on | off>; on hands a finished result to the model as a follow-up turn",
-							"warning",
-						);
-						return;
-					}
-					applyConfig({ ...config, wakeOnComplete: value === "on" });
-					ctx.ui.notify(`wake-up on completion ${value} for this session`, "info");
-					return;
-				}
-				case "report": {
+				case "report-running": {
 					const mode = parts[1];
 					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
 						ctx.ui.notify(
-							`usage: /bg report <${REPORT_MODES.join(" | ")}> (${REPORT_MODES.map((name) => `${name}: ${reportMeaning(name)}`).join("; ")})`,
+							`usage: /bg report-running <${REPORT_MODES.join(" | ")}> (${REPORT_MODES.map((name) => `${name}: ${reportMeaning(name, "running")}`).join("; ")})`,
 							"warning",
 						);
 						return;
 					}
-					applyConfig({ ...config, report: mode as BgConfig["report"] });
-					ctx.ui.notify(`task reporting set to "${mode}" for this session`, "info");
+					applyConfig({ ...config, reportRunning: mode as BgConfig["reportRunning"] });
+					ctx.ui.notify(`running-task reporting set to "${mode}" for this session`, "info");
+					return;
+				}
+				case "report-complete": {
+					const mode = parts[1];
+					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
+						ctx.ui.notify(
+							`usage: /bg report-complete <${REPORT_MODES.join(" | ")}> (${REPORT_MODES.map((name) => `${name}: ${reportMeaning(name, "complete")}`).join("; ")})`,
+							"warning",
+						);
+						return;
+					}
+					applyConfig({ ...config, reportComplete: mode as BgConfig["reportComplete"] });
+					ctx.ui.notify(`finished-task reporting set to "${mode}" for this session`, "info");
+					return;
+				}
+				case "report": {
+					// Old command name: report describes running tasks, now report-running.
+					const mode = parts[1];
+					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
+						ctx.ui.notify(
+							`usage: /bg report-running <${REPORT_MODES.join(" | ")}> (old name: /bg report)`,
+							"warning",
+						);
+						return;
+					}
+					applyConfig({ ...config, reportRunning: mode as BgConfig["reportRunning"] });
+					ctx.ui.notify(`running-task reporting set to "${mode}" for this session (renamed to /bg report-running)`, "info");
+					return;
+				}
+				case "wake": {
+					// Old command name: wake was the boolean form of report-complete.
+					const value = parts[1];
+					if (value !== "on" && value !== "off") {
+						ctx.ui.notify(
+							"usage: /bg report-complete <turn | settle | off> (old name: /bg wake <on | off>)",
+							"warning",
+						);
+						return;
+					}
+					applyConfig({ ...config, reportComplete: value === "on" ? "settle" : "off" });
+					ctx.ui.notify(`finished-task reporting set to "${value === "on" ? "settle" : "off"}" for this session (renamed from /bg wake)`, "info");
 					return;
 				}
 				case "config": {

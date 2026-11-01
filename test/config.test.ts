@@ -10,27 +10,50 @@ function tempDir(): string {
 	return mkdtempSync(join(tmpdir(), "pi-bg-config-"));
 }
 
-test("defaults are safe and report at settle", () => {
+test("defaults report both running and finished tasks at settle", () => {
 	assert.equal(DEFAULT_CONFIG.enabled, true);
-	assert.equal(DEFAULT_CONFIG.report, "settle");
-	assert.equal(DEFAULT_CONFIG.wakeOnComplete, true, "a finished task wakes the model by default");
+	assert.equal(DEFAULT_CONFIG.reportRunning, "settle");
+	assert.equal(DEFAULT_CONFIG.reportComplete, "settle");
 	assert.ok(DEFAULT_CONFIG.backgroundAfterSec > 0);
 });
 
-test("wake-on-completion is a switch of its own, set by file, environment or flags", () => {
-	assert.deepEqual(parseConfigValues({ wakeOnComplete: false }, "unit").values, { wakeOnComplete: false });
-	assert.deepEqual(envLayer({ PI_BG_WAKE: "off" }).values, { wakeOnComplete: false });
-	assert.deepEqual(flagLayer({ wake: false }).values, { wakeOnComplete: false });
-	assert.deepEqual(parseConfigValues({ wakeOnComplete: "maybe" }, "unit").warnings.length, 1);
+test("the two report keys have the same mode choices, set by file, environment or flags", () => {
+	assert.deepEqual(parseConfigValues({ reportRunning: "turn", reportComplete: "off" }, "unit").values, {
+		reportRunning: "turn",
+		reportComplete: "off",
+	});
+	assert.deepEqual(envLayer({ PI_BG_REPORT_RUNNING: "turn", PI_BG_REPORT_COMPLETE: "turn" }).values, {
+		reportRunning: "turn",
+		reportComplete: "turn",
+	});
+	assert.deepEqual(flagLayer({ reportRunning: "settle", reportComplete: "off" }).values, {
+		reportRunning: "settle",
+		reportComplete: "off",
+	});
+	assert.equal(parseConfigValues({ reportRunning: "loud" }, "unit").warnings.length, 1);
+	assert.equal(parseConfigValues({ reportComplete: "maybe" }, "unit").warnings.length, 1);
 });
 
-test('the removed "complete" mode becomes settle with wake, and says so', () => {
-	const layer = parseConfigValues({ report: "complete" }, "unit");
-	assert.deepEqual(layer.values, { report: "settle", wakeOnComplete: true });
-	assert.match(layer.warnings[0] ?? "", /not a mode any more; using "settle" with wake on/);
+test("old report and wake keys map onto the clearer pair and say so", () => {
+	const report = parseConfigValues({ report: "turn" }, "unit");
+	assert.deepEqual(report.values, { reportRunning: "turn" });
+	assert.match(report.warnings[0] ?? "", /now "reportRunning"/);
+
+	const wake = parseConfigValues({ wakeOnComplete: false }, "unit");
+	assert.deepEqual(wake.values, { reportComplete: "off" });
+	assert.match(wake.warnings[0] ?? "", /now "reportComplete"/);
+
+	const complete = parseConfigValues({ report: "complete" }, "unit");
+	assert.deepEqual(complete.values, { reportRunning: "settle", reportComplete: "settle" });
+	assert.match(complete.warnings[0] ?? "", /not a mode any more/);
+
+	const oldBoolean = parseConfigValues({ reportRunning: false }, "unit");
+	assert.deepEqual(oldBoolean.values, { reportRunning: "off" });
+	assert.match(oldBoolean.warnings[0] ?? "", /used to be a boolean/);
+
 	const env = envLayer({ PI_BG_REPORT: "complete" });
-	assert.equal(env.values.report, "settle");
-	assert.equal(env.values.wakeOnComplete, true);
+	assert.equal(env.values.reportRunning, "settle");
+	assert.equal(env.values.reportComplete, "settle");
 	assert.match(env.warnings[0] ?? "", /PI_BG_REPORT/);
 });
 
@@ -45,12 +68,12 @@ test("finished tasks are gathered into one report for a bounded window", () => {
 
 test("bad values are reported and ignored instead of failing startup", () => {
 	const layer = parseConfigValues(
-		{ report: "every-turn", backgroundAfterSec: -5, enabled: "yes", ui: false, nope: 1 },
+		{ reportRunning: "every-turn", backgroundAfterSec: -5, enabled: "yes", ui: false, nope: 1 },
 		"unit",
 	);
 	assert.deepEqual(layer.values, { ui: false });
 	assert.equal(layer.warnings.length, 4);
-	assert.match(layer.warnings[0] ?? "", /report/);
+	assert.match(layer.warnings[0] ?? "", /reportRunning/);
 	assert.match(layer.warnings[3] ?? "", /unknown setting/);
 });
 
@@ -62,11 +85,11 @@ test("invalid regexes in neverBackground are dropped with a warning", () => {
 
 test("later layers override earlier ones key by key", () => {
 	const merged = mergeLayers([
-		{ source: "user", values: { backgroundAfterSec: 30, report: "turn" }, warnings: [] },
-		{ source: "project", values: { report: "off" }, warnings: [] },
+		{ source: "user", values: { backgroundAfterSec: 30, reportRunning: "turn" }, warnings: [] },
+		{ source: "project", values: { reportRunning: "off" }, warnings: [] },
 	]);
 	assert.equal(merged.config.backgroundAfterSec, 30);
-	assert.equal(merged.config.report, "off");
+	assert.equal(merged.config.reportRunning, "off");
 	assert.deepEqual(merged.config.neverBackground, []);
 });
 
@@ -75,14 +98,20 @@ test("environment overrides come after files", () => {
 	writeFileSync(join(dir, "bg-tasks.json"), JSON.stringify({ backgroundAfterSec: 45 }));
 	const resolved = resolveConfig({
 		cwd: process.cwd(),
-		env: { PI_BG_CONFIG_FILE: join(dir, "bg-tasks.json"), PI_BG_AFTER_SEC: "5", PI_BG_REPORT: "turn" },
+		env: {
+			PI_BG_CONFIG_FILE: join(dir, "bg-tasks.json"),
+			PI_BG_AFTER_SEC: "5",
+			PI_BG_REPORT_RUNNING: "turn",
+			PI_BG_REPORT_COMPLETE: "off",
+		},
 	});
 	assert.equal(resolved.config.backgroundAfterSec, 5);
-	assert.equal(resolved.config.report, "turn");
+	assert.equal(resolved.config.reportRunning, "turn");
+	assert.equal(resolved.config.reportComplete, "off");
 });
 
 test("invalid environment values warn and change nothing", () => {
-	const layer = envLayer({ PI_BG_AFTER_SEC: "soon", PI_BG_REPORT: "loud", PI_BG_DISABLE: "1" });
+	const layer = envLayer({ PI_BG_AFTER_SEC: "soon", PI_BG_REPORT_RUNNING: "loud", PI_BG_DISABLE: "1" });
 	assert.deepEqual(layer.values, { enabled: false });
 	assert.equal(layer.warnings.length, 2);
 });
@@ -91,7 +120,7 @@ test("project config overrides user config, and flags beat both", () => {
 	const user = tempDir();
 	const project = tempDir();
 	mkdirSync(join(project, ".pi"), { recursive: true });
-	writeFileSync(join(user, "bg-tasks.json"), JSON.stringify({ backgroundAfterSec: 60, report: "turn" }));
+	writeFileSync(join(user, "bg-tasks.json"), JSON.stringify({ backgroundAfterSec: 60, reportRunning: "turn" }));
 	writeFileSync(join(project, ".pi", "bg-tasks.json"), JSON.stringify({ backgroundAfterSec: 15 }));
 	const resolved = resolveConfig({
 		cwd: project,
@@ -99,7 +128,7 @@ test("project config overrides user config, and flags beat both", () => {
 		flags: { afterSec: 2 },
 	});
 	assert.equal(resolved.config.backgroundAfterSec, 2);
-	assert.equal(resolved.config.report, "turn");
+	assert.equal(resolved.config.reportRunning, "turn");
 });
 
 test("malformed config files are reported, not fatal", () => {
@@ -113,11 +142,30 @@ test("malformed config files are reported, not fatal", () => {
 });
 
 test("flags translate into config values, and bad ones are reported", () => {
-	const layer = flagLayer({ off: true, afterSec: 7, report: "turn" });
-	assert.deepEqual(layer.values, { enabled: false, backgroundAfterSec: 7, report: "turn" });
-	const bad = flagLayer({ afterSec: Number.NaN, report: "loud" });
+	const layer = flagLayer({ off: true, afterSec: 7, reportRunning: "turn", reportComplete: "off" });
+	assert.deepEqual(layer.values, {
+		enabled: false,
+		backgroundAfterSec: 7,
+		reportRunning: "turn",
+		reportComplete: "off",
+	});
+	const bad = flagLayer({ afterSec: Number.NaN, reportRunning: "loud", reportComplete: "loud" });
 	assert.deepEqual(bad.values, {});
-	assert.equal(bad.warnings.length, 2);
+	assert.equal(bad.warnings.length, 3);
+});
+
+test("old flags still mean the same thing", () => {
+	const legacyReport = flagLayer({ report: "turn" });
+	assert.deepEqual(legacyReport.values, { reportRunning: "turn" });
+	assert.match(legacyReport.warnings[0] ?? "", /reportRunning/);
+
+	const legacyWake = flagLayer({ wake: false });
+	assert.deepEqual(legacyWake.values, { reportComplete: "off" });
+	assert.match(legacyWake.warnings[0] ?? "", /--bg-report-complete/);
+
+	// The clearer flags win when both old and new are supplied.
+	const both = flagLayer({ report: "off", reportRunning: "turn", wake: false, reportComplete: "settle" });
+	assert.deepEqual(both.values, { reportRunning: "turn", reportComplete: "settle" });
 });
 
 test("--bg-off disables backgrounding through a flag", () => {

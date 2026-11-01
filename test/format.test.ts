@@ -151,20 +151,28 @@ test("an immediate background says so instead of claiming it waited", () => {
 test("the notice and the status block say whether a finished task announces itself", () => {
 	const store = registry();
 	const task = makeTask(store, "npm run build");
-	assert.match(backgroundNotice(task, Date.now() + 5_000, true), /its result will reach you when it finishes/);
-	assert.match(backgroundNotice(task, Date.now() + 5_000, false), /nothing will announce it when it ends/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, "settle"), /its result will reach you when it finishes/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, "turn"), /reported at the end of a turn/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, "off"), /nothing will announce it when it ends/);
 	store.finish(task, { status: "completed", exitCode: 0 });
 
 	const loud = statusBlock({ tasks: [task], config: DEFAULT_CONFIG, registry: store, now: Date.now() });
 	assert.match(loud, /A finished task reports itself/);
+	const turn = statusBlock({
+		tasks: [task],
+		config: { ...DEFAULT_CONFIG, reportComplete: "turn" },
+		registry: store,
+		now: Date.now(),
+	});
+	assert.match(turn, /report themselves at the end of a turn/);
 	const quiet = statusBlock({
 		tasks: [task],
-		config: { ...DEFAULT_CONFIG, wakeOnComplete: false },
+		config: { ...DEFAULT_CONFIG, reportComplete: "off" },
 		registry: store,
 		now: Date.now(),
 	});
 	assert.match(quiet, /Finished tasks stay quiet/);
-	for (const text of [loud, quiet]) {
+	for (const text of [loud, turn, quiet]) {
 		assert.equal(text.includes("bg_wait"), false, "there is no bg_wait tool any more");
 	}
 });

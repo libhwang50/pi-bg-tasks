@@ -19,10 +19,9 @@ test("every editable setting has a row, in the order the panel shows them", () =
 		[
 			"enabled",
 			"backgroundAfterSec",
-			"report",
-			"wakeOnComplete",
-			"batchWindowMs",
 			"reportRunning",
+			"reportComplete",
+			"batchWindowMs",
 			"maxTasks",
 			"maxTaskSec",
 			"statusMaxTasks",
@@ -83,15 +82,22 @@ test("applying a choice returns a new config and a one-line note", () => {
 
 	const numeric = applySetting(DEFAULT_CONFIG, "backgroundAfterSec", "45");
 	assert.equal(numeric?.config.backgroundAfterSec, 45);
-	const mode = applySetting(DEFAULT_CONFIG, "report", "turn");
-	assert.equal(mode?.config.report, "turn");
+
+	const running = applySetting(DEFAULT_CONFIG, "reportRunning", "turn");
+	assert.equal(running?.config.reportRunning, "turn");
+	assert.equal(running?.note, "reportRunning=turn");
+
+	const complete = applySetting(DEFAULT_CONFIG, "reportComplete", "off");
+	assert.equal(complete?.config.reportComplete, "off");
+	assert.equal(complete?.note, "reportComplete=off");
 });
 
 test("values that are not sensible are refused instead of stored", () => {
 	for (const bad of ["abc", "-5", "", "NaN", "Infinity"]) {
 		assert.equal(applySetting(DEFAULT_CONFIG, "backgroundAfterSec", bad), undefined, `${bad} is refused`);
 	}
-	assert.equal(applySetting(DEFAULT_CONFIG, "report", "loud"), undefined);
+	assert.equal(applySetting(DEFAULT_CONFIG, "reportRunning", "loud"), undefined);
+	assert.equal(applySetting(DEFAULT_CONFIG, "reportComplete", "loud"), undefined);
 	assert.equal(applySetting(DEFAULT_CONFIG, "enabled", "yes")?.config.enabled, false, "anything but true turns it off");
 });
 
@@ -102,4 +108,3 @@ test("reset restores defaults but keeps the patterns from the config file", () =
 	assert.equal(applied?.config.maxTasks, DEFAULT_CONFIG.maxTasks);
 	assert.deepEqual(applied?.config.neverBackground, ["^ssh "]);
 });
-

@@ -9,7 +9,7 @@
 
 import { Type } from "typebox";
 import { createBashToolDefinition, createLocalBashOperations, type BashOperations } from "@earendil-works/pi-coding-agent";
-import type { BgConfig } from "./config.ts";
+import type { BgConfig, ReportMode } from "./config.ts";
 import { decide } from "./policy.ts";
 import type { BgTask, TaskRegistry } from "./registry.ts";
 import { backgroundNotice } from "./format.ts";
@@ -71,10 +71,10 @@ function withForegroundMetadata(result: ToolResult): ToolResult {
 	return { ...result, structuredContent: { ...result.structuredContent, backgrounded: false } };
 }
 
-function backgroundResult(result: ToolResult, task: BgTask, registry: TaskRegistry, wake: boolean): ToolResult {
+function backgroundResult(result: ToolResult, task: BgTask, registry: TaskRegistry, reportComplete: ReportMode): ToolResult {
 	const now = registry.now();
 	const partial = textOf(result);
-	const notice = backgroundNotice(task, now, wake);
+	const notice = backgroundNotice(task, now, reportComplete);
 	const text = `${partial.length > 0 ? `${partial}\n\n` : ""}${notice}`;
 	const inner = result.structuredContent ?? {};
 	const innerOutput = typeof inner.output === "string" ? inner.output : partial;
@@ -111,9 +111,11 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 	if (config.enabled) {
 		guidelines.push(
 			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, stop it with bg_kill." +
-				(config.wakeOnComplete
-					? " You are told when it finishes, so there is no need to wait for it; tasks that finish together are reported in one message."
-					: " Nothing announces it when it ends, so check with bg_output before relying on the result."),
+				(config.reportComplete === "off"
+					? " Nothing announces it when it ends, so check with bg_output before relying on the result."
+					: config.reportComplete === "turn"
+						? " Its result is reported at the end of a turn, so there is no need to wait for it; tasks that finish together are reported in one message."
+						: " You are told when it finishes, so there is no need to wait for it; tasks that finish together are reported in one message."),
 		);
 	}
 
@@ -173,7 +175,7 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 					ctx,
 				)) as ToolResult;
 				if (!handle.isDetached()) return withForegroundMetadata(result);
-				return backgroundResult(result, task, registry, current.wakeOnComplete);
+				return backgroundResult(result, task, registry, current.reportComplete);
 			} finally {
 				// A command that finished in the foreground leaves no task and no log behind.
 				if (!handle.isDetached()) registry.forget(task);

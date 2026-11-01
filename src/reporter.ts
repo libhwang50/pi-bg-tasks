@@ -2,9 +2,10 @@
  * What the model is told about background tasks, and when.
  *
  * Two independent switches decide that:
- * - `report` decides when the model is told about tasks that are still running ("turn" inside the
- *   current run, "settle" when its response would end, "off" never proactively).
- * - `wakeOnComplete` decides whether a finished result is handed to the model by itself.
+ * - `reportRunning` decides when the model is told about tasks that are still running ("turn" inside
+ *   the current run, "settle" when its response would end, "off" never proactively).
+ * - `reportComplete` decides when a finished result is handed to the model ("turn" at the end of a
+ *   turn, "settle" when its response would end as a follow-up, "off" never proactively).
  *
  * The reporter only produces plain drafts; Pi entry/message shapes stay in index.ts so this policy is
  * unit testable. It never throws: reporting must not break a run.
@@ -85,68 +86,84 @@ export class StatusReporter {
 	}
 
 	/**
-	 * `report: "turn"`: one status block per turn. The run is already continuing here, so no
-	 * continuation is requested. Terminal results are marked as reported so nothing repeats them.
+	 * `reportComplete: "turn"`: a completion report at the end of each turn, inside the current run.
+	 * `reportRunning: "turn"`: a status block for running tasks at the same boundary.
 	 */
 	turnDrafts(): ReportDraft[] {
 		const config = this.#getConfig();
-		if (!config.enabled || config.report !== "turn") return [];
+		if (!config.enabled) return [];
 		const registry = this.#getRegistry();
-		const tracked = this.#tracked();
-		const running = tracked.filter((task) => !isTerminal(task.status));
-		const unreported = registry.unreportedTerminal();
-		if (running.length === 0 && unreported.length === 0) return [];
-		const shown = [
-			...unreported,
-			...(config.reportRunning ? running : []),
-		];
-		if (shown.length === 0) return [];
-		registry.markReported(unreported);
-		const draft = this.#statusDraft(shown, false);
-		return draft ? [draft] : [];
+		const drafts: ReportDraft[] = [];
+
+		if (config.reportComplete === "turn") {
+			const unreported = registry.unreportedTerminal();
+			if (unreported.length > 0) {
+				const notice = this.#noticeDraft(unreported);
+				if (notice) {
+					drafts.push(notice);
+					registry.markReported(unreported);
+				}
+			}
+		}
+
+		if (config.reportRunning === "turn") {
+			const running = this.#tracked().filter((task) => !isTerminal(task.status));
+			if (running.length > 0) {
+				const status = this.#statusDraft(running, false);
+				if (status) drafts.push(status);
+			}
+		}
+
+		return drafts;
 	}
 
 	/**
-	 * End of the model's response. Finished results reach the model here unless the wake-up path has
-	 * already handed them over, and one bounded continuation lets the model act on them. Still-running
-	 * tasks appear only when `report` is not "off" and running tasks are wanted.
+	 * End of the model's response. Finished results are delivered here when `reportComplete` is
+	 * "settle"; one bounded continuation lets the model act on them. Running tasks are delivered here
+	 * when `reportRunning` is "settle" and have not already been shown in this run.
 	 */
 	settleReport(options: { canContinue: boolean }): SettleReport {
 		const config = this.#getConfig();
-		if (!config.enabled || config.report === "off") return { drafts: [], requestContinue: false };
+		if (!config.enabled) return { drafts: [], requestContinue: false };
 		const registry = this.#getRegistry();
-		const unreported = registry.unreportedTerminal();
-		const tracked = this.#tracked();
-		const running = tracked.filter((task) => !isTerminal(task.status));
 		const drafts: ReportDraft[] = [];
 		let requestContinue = false;
-		if (unreported.length > 0) {
-			const notice = this.#noticeDraft(unreported);
-			if (notice) drafts.push(notice);
-			registry.markReported(unreported);
-			if (this.#continuations < this.#maxContinuations && options.canContinue) {
-				requestContinue = true;
-				this.#continuations += 1;
+
+		if (config.reportComplete === "settle") {
+			const unreported = registry.unreportedTerminal();
+			if (unreported.length > 0) {
+				const notice = this.#noticeDraft(unreported);
+				if (notice) drafts.push(notice);
+				registry.markReported(unreported);
+				if (this.#continuations < this.#maxContinuations && options.canContinue) {
+					requestContinue = true;
+					this.#continuations += 1;
+				}
 			}
 		}
-		if (running.length > 0 && config.reportRunning && drafts.length === 0 && !this.#runningAtSettle) {
-			const status = this.#statusDraft(running, false);
-			if (status) {
-				drafts.push(status);
-				this.#runningAtSettle = true;
+
+		if (config.reportRunning === "settle" && !this.#runningAtSettle) {
+			const running = this.#tracked().filter((task) => !isTerminal(task.status));
+			if (running.length > 0) {
+				const status = this.#statusDraft(running, false);
+				if (status) {
+					drafts.push(status);
+					this.#runningAtSettle = true;
+				}
 			}
 		}
+
 		return { drafts, requestContinue };
 	}
 
 	/**
-	 * Wake-up: one report covering every detached task that finished since the last one was sent. The
-	 * caller decides when to ask for it - a short window after a task lands, so that commands finishing
-	 * at roughly the same time share a message.
+	 * Wake-up: one report covering every detached task that finished since the last one was sent.
+	 * This is the `reportComplete: "settle"` path. The caller decides when to ask for it - a short
+	 * window after a task lands, so commands finishing at roughly the same time share a message.
 	 */
 	wakeBatch(): ReportDraft | undefined {
 		const config = this.#getConfig();
-		if (!config.enabled || !config.wakeOnComplete) return undefined;
+		if (!config.enabled || config.reportComplete !== "settle") return undefined;
 		const registry = this.#getRegistry();
 		const batch = registry.unreportedTerminal();
 		if (batch.length === 0) return undefined;

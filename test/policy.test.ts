@@ -9,7 +9,7 @@ const config = (overrides = {}) => ({ ...DEFAULT_CONFIG, ...overrides });
 test("defaults background long commands and report at settle", () => {
 	const decision = decide({ command: "npm test", config: config(), activeTasks: 0 });
 	assert.equal(decision.directive, "auto");
-	assert.equal(config().report, "settle");
+	assert.equal(config().reportRunning, "settle");
 });
 
 test("disabled extension never backgrounds", () => {

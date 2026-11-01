@@ -3,7 +3,8 @@
  *
  * Pi calls `getArgumentCompletions(argumentPrefix)` with everything typed after the command name and
  * replaces that text with the returned `value`, so a value always names the whole argument string
- * (for example `report turn`). A trailing space in `value` leaves the cursor ready for the next word.
+ * (for example `report-running turn`). A trailing space in `value` leaves the cursor ready for the next
+ * word.
  */
 
 import type { BgConfig, ReportMode } from "./config.ts";
@@ -32,7 +33,9 @@ export interface SubCommand {
 	name: string;
 	description: string;
 	/** What follows in the menu, if anything. Shown in the completion description. */
-	takes?: "task" | "seconds" | "mode" | "switch" | "none";
+	takes?: "task" | "seconds" | "mode" | "none";
+	/** Which report the mode argument belongs to. */
+	report?: "running" | "complete";
 }
 
 export const BG_SUBCOMMANDS: readonly SubCommand[] = [
@@ -43,8 +46,8 @@ export const BG_SUBCOMMANDS: readonly SubCommand[] = [
 	{ name: "on", description: "enable automatic backgrounding", takes: "none" },
 	{ name: "off", description: "disable automatic backgrounding", takes: "none" },
 	{ name: "after", description: "detach after N seconds, 0 = only when asked", takes: "seconds" },
-	{ name: "report", description: "how running tasks reach the model", takes: "mode" },
-	{ name: "wake", description: "wake the model when a task finishes", takes: "switch" },
+	{ name: "report-running", description: "how running tasks reach the model", takes: "mode", report: "running" },
+	{ name: "report-complete", description: "how finished tasks reach the model", takes: "mode", report: "complete" },
 	{ name: "config", description: "open the settings panel", takes: "none" },
 ];
 
@@ -111,25 +114,14 @@ export function completeArgs(argumentPrefix: string, ctx: CompletionContext): Co
 					label: value,
 					description: value === "0" ? "only when the model asks" : `detach after ${value}s`,
 				}));
-		case "mode":
+		case "mode": {
+			const target = sub.report ?? "running";
 			return REPORT_MODES.filter((mode: ReportMode) => mode.startsWith(partial)).map((mode: ReportMode) => ({
 				value: `${head} ${mode}`,
 				label: mode,
-				description: reportMeaning(mode),
+				description: reportMeaning(mode, target),
 			}));
-		case "switch":
-			return ["on", "off"]
-				.filter((value) => value.startsWith(partial))
-				.map((value) => ({
-					value: `${head} ${value}`,
-					label: value,
-					description:
-						value === (ctx.config.wakeOnComplete ? "on" : "off")
-							? `already ${value}`
-							: value === "on"
-								? "hand the result to the model when it finishes"
-								: "stay silent about finished tasks",
-				}));
+		}
 		default:
 			return [];
 	}
