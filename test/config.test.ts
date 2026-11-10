@@ -34,27 +34,26 @@ test("the two report keys have the same mode choices, set by file, environment o
 	assert.equal(parseConfigValues({ reportComplete: "maybe" }, "unit").warnings.length, 1);
 });
 
-test("old report and wake keys map onto the clearer pair and say so", () => {
-	const report = parseConfigValues({ report: "turn" }, "unit");
-	assert.deepEqual(report.values, { reportRunning: "turn" });
-	assert.match(report.warnings[0] ?? "", /now "reportRunning"/);
+test("the two blocks can be hidden from the transcript without hiding them from the model", () => {
+	assert.equal(DEFAULT_CONFIG.displayRunning, false, "a running build does not clutter the transcript");
+	assert.equal(DEFAULT_CONFIG.displayComplete, true, "results are worth showing");
+	assert.deepEqual(parseConfigValues({ displayRunning: true, displayComplete: false }, "unit").values, {
+		displayRunning: true,
+		displayComplete: false,
+	});
+	assert.deepEqual(envLayer({ PI_BG_DISPLAY_RUNNING: "on", PI_BG_DISPLAY_COMPLETE: "off" }).values, {
+		displayRunning: true,
+		displayComplete: false,
+	});
+	assert.equal(parseConfigValues({ displayRunning: "yes" }, "unit").warnings.length, 1);
+});
 
-	const wake = parseConfigValues({ wakeOnComplete: false }, "unit");
-	assert.deepEqual(wake.values, { reportComplete: "off" });
-	assert.match(wake.warnings[0] ?? "", /now "reportComplete"/);
-
-	const complete = parseConfigValues({ report: "complete" }, "unit");
-	assert.deepEqual(complete.values, { reportRunning: "settle", reportComplete: "settle" });
-	assert.match(complete.warnings[0] ?? "", /not a mode any more/);
-
-	const oldBoolean = parseConfigValues({ reportRunning: false }, "unit");
-	assert.deepEqual(oldBoolean.values, { reportRunning: "off" });
-	assert.match(oldBoolean.warnings[0] ?? "", /used to be a boolean/);
-
-	const env = envLayer({ PI_BG_REPORT: "complete" });
-	assert.equal(env.values.reportRunning, "settle");
-	assert.equal(env.values.reportComplete, "settle");
-	assert.match(env.warnings[0] ?? "", /PI_BG_REPORT/);
+test("names that are no longer settings are reported instead of guessed at", () => {
+	for (const retired of ["report", "wakeOnComplete"]) {
+		const layer = parseConfigValues({ [retired]: "turn" }, "unit");
+		assert.deepEqual(layer.values, {});
+		assert.match(layer.warnings[0] ?? "", new RegExp(`unknown setting "${retired}"`));
+	}
 });
 
 test("finished tasks are gathered into one report for a bounded window", () => {
@@ -154,18 +153,11 @@ test("flags translate into config values, and bad ones are reported", () => {
 	assert.equal(bad.warnings.length, 3);
 });
 
-test("old flags still mean the same thing", () => {
-	const legacyReport = flagLayer({ report: "turn" });
-	assert.deepEqual(legacyReport.values, { reportRunning: "turn" });
-	assert.match(legacyReport.warnings[0] ?? "", /reportRunning/);
-
-	const legacyWake = flagLayer({ wake: false });
-	assert.deepEqual(legacyWake.values, { reportComplete: "off" });
-	assert.match(legacyWake.warnings[0] ?? "", /--bg-report-complete/);
-
-	// The clearer flags win when both old and new are supplied.
-	const both = flagLayer({ report: "off", reportRunning: "turn", wake: false, reportComplete: "settle" });
-	assert.deepEqual(both.values, { reportRunning: "turn", reportComplete: "settle" });
+test("each report flag sets only its own key", () => {
+	const running = flagLayer({ reportRunning: "turn" });
+	assert.deepEqual(running.values, { reportRunning: "turn" });
+	const complete = flagLayer({ reportComplete: "off" });
+	assert.deepEqual(complete.values, { reportComplete: "off" });
 });
 
 test("--bg-off disables backgrounding through a flag", () => {

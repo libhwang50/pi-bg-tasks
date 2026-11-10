@@ -109,13 +109,15 @@ export function createBackgroundingBashTool(deps: BashToolDeps) {
 		` Read moved tasks with bg_status, bg_output, and bg_kill passing their task id.`;
 	const guidelines = [...(shape.promptGuidelines ?? [])];
 	if (config.enabled) {
+		// One line per idea: what to do with a running task, and whether its result announces itself.
+		// Tasks that finish together are reported in one message, which the model should expect.
 		guidelines.push(
-			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, stop it with bg_kill." +
-				(config.reportComplete === "off"
-					? " Nothing announces it when it ends, so check with bg_output before relying on the result."
-					: config.reportComplete === "turn"
-						? " Its result is reported at the end of a turn, so there is no need to wait for it; tasks that finish together are reported in one message."
-						: " You are told when it finishes, so there is no need to wait for it; tasks that finish together are reported in one message."),
+			"A command you moved to the background keeps running; do not run it again. Check it with bg_status, read its log with bg_output, stop it with bg_kill.",
+		);
+		guidelines.push(
+			config.reportComplete === "off"
+				? "Nothing announces a finished task: read its log with bg_output before relying on the result."
+				: "You are told when a backgrounded command finishes, even if you end the turn first, so do not poll it or wait for it; results that land together come in one message.",
 		);
 	}
 

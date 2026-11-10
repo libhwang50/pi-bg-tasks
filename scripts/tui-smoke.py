@@ -175,13 +175,22 @@ def scenario_settings(pi):
     pi.keys("/exit", 3.0)
     screen = pi.screen()
     flat = " ".join(screen.split())
-    rows = ["Background long commands", "Background after (s)", "Report running tasks", "Report finished tasks", "Batch finished tasks (ms)", "Max running tasks"]
+    rows = [
+        "Background long commands",
+        "Background after (s)",
+        "Report running tasks",
+        "Report finished tasks",
+        "Show running blocks to you",
+        "Show finished notices to you",
+        "Batch finished tasks (ms)",
+        "Max running tasks",
+    ]
     checks = [
         ("Tab completed the subcommand", "/bg after " in flat),
         ("completed text ran as a command", "usage: /bg after" in flat),
         ("settings panel rows", all(row in flat for row in rows)),
         ("row values shown", "true" in flat and re.search(r"Background after \(s\)\s+20", flat) is not None),
-        ("row count shown", "(1/15)" in flat),
+        ("row count shown", "(1/17)" in flat),
         ("cycled value stuck after reopen", re.search(r"Background after \(s\)\s+5", flat) is not None),
         ("change is reported", "changed for this session: backgroundAfterSec" in flat),
     ]
@@ -311,8 +320,9 @@ def transcript_order(path):
     return entries
 
 
-def scenario_wake(pi):
-    """Wake-up: a task that finishes on its own starts a follow-up turn. Nothing else may talk."""
+def scenario_wake(pi, label="wake"):
+    """Wake-up: a task that finishes on its own reaches the model after it settled, as a turn of its
+    own. `reportComplete` settle and turn must both do this; nothing else may talk."""
     marker = "SMOKE_WAKE_TASK"
     subprocess.run(["pkill", "-f", marker], capture_output=True)
     pi.keys(
@@ -357,15 +367,15 @@ def scenario_wake(pi):
     settled_first = any(kind == "assistant" for kind, _ in entries[notice_at - 1 : notice_at]) if notice_at > 0 else False
     pi.keys("/exit", 3.0)
     result_at = next((i for i, (kind, text) in enumerate(entries) if kind == "toolResult" and f"task id {task_id}" in text), -1)
-    print("[wake] session:", session)
-    print("[wake] task:", task_id, "tool result entry:", result_at, "notice entry:", notice_at, "entries:", len(entries))
+    print(f"[{label}] session:", session)
+    print(f"[{label}] task:", task_id, "tool result entry:", result_at, "notice entry:", notice_at, "entries:", len(entries))
     checks = [
         ("the command was moved to the background", task_id != ""),
         ("the model ended its turn before the notice", result_at >= 0 and notice_at > result_at and settled_first),
         ("the finished task reached the session", notice_at >= 0),
         ("the model was woken and replied", replied_after),
     ]
-    result = report("wake", checks, problems_in(pi.screen()))
+    result = report(label, checks, problems_in(pi.screen()))
     if result:
         print("--- entries after the notice ---")
         for kind, text in entries[notice_at:] if notice_at >= 0 else []:
@@ -430,13 +440,14 @@ def scenario_batch(pi):
 
 def main():
     argv = sys.argv[1:]
-    scenario_flags = ("--settings", "--with-task", "--commands", "--wake", "--batch")
+    scenario_flags = ("--settings", "--with-task", "--commands", "--wake", "--wake-turn", "--batch")
     chosen = [flag for flag in scenario_flags if flag in argv]
     chosen_name = {
         "--settings": "settings",
         "--with-task": "task",
         "--commands": "commands",
         "--wake": "wake",
+        "--wake-turn": "wake-turn",
         "--batch": "batch",
     }[chosen[0]]
     scenario = chosen_name
@@ -457,6 +468,12 @@ def main():
         os.environ["PI_BG_AFTER_SEC"] = "3"
         os.environ["PI_BG_REPORT_RUNNING"] = "off"
         os.environ["PI_BG_REPORT_COMPLETE"] = "settle"
+    if scenario == "wake-turn":
+        # Same property as --wake, delivered by the turn path: a result that appears after the model
+        # has settled must still start a turn, not wait for some later request.
+        os.environ["PI_BG_AFTER_SEC"] = "3"
+        os.environ["PI_BG_REPORT_RUNNING"] = "off"
+        os.environ["PI_BG_REPORT_COMPLETE"] = "turn"
     if scenario == "batch":
         # Two commands finish together; the window is wide enough to cover a slow model.
         os.environ["PI_BG_AFTER_SEC"] = "3"
@@ -469,6 +486,7 @@ def main():
         "settings": scenario_settings,
         "task": scenario_task,
         "wake": scenario_wake,
+        "wake-turn": lambda pi: scenario_wake(pi, "wake-turn"),
         "batch": scenario_batch,
     }
     failed = handlers[scenario](pi)

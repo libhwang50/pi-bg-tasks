@@ -56,7 +56,7 @@ test("the status block lists tasks with their state, log path, and a next step",
 	assert.match(text, /bg-2 completed exit=0/);
 	assert.match(text, /last output: compiling 42%/);
 	assert.ok(text.includes(finished.outputPath));
-	assert.match(text, /do not start a backgrounded command again/i);
+	assert.match(text, /even if you end this turn first/);
 });
 
 test("the status block obeys its own size limits", () => {
@@ -151,27 +151,33 @@ test("an immediate background says so instead of claiming it waited", () => {
 test("the notice and the status block say whether a finished task announces itself", () => {
 	const store = registry();
 	const task = makeTask(store, "npm run build");
-	assert.match(backgroundNotice(task, Date.now() + 5_000, "settle"), /its result will reach you when it finishes/);
-	assert.match(backgroundNotice(task, Date.now() + 5_000, "turn"), /reported at the end of a turn/);
-	assert.match(backgroundNotice(task, Date.now() + 5_000, "off"), /nothing will announce it when it ends/);
+	const settle = backgroundNotice(task, Date.now() + 5_000, "settle");
+	assert.match(settle, /this call is not tied to it/);
+	assert.match(settle, /even if you end this turn first/);
+	assert.match(settle, /Do not poll it, wait for it, or run it again/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, "turn"), /at the end of the current turn or as soon as it ends if you have already stopped/);
+	assert.match(backgroundNotice(task, Date.now() + 5_000, "off"), /Nothing announces a backgrounded command when it ends/);
+	for (const mode of ["settle", "turn", "off"] as const) {
+		assert.match(backgroundNotice(task, Date.now() + 5_000, mode), /Task id for all three tools: "bg-1"/);
+	}
 	store.finish(task, { status: "completed", exitCode: 0 });
 
 	const loud = statusBlock({ tasks: [task], config: DEFAULT_CONFIG, registry: store, now: Date.now() });
-	assert.match(loud, /A finished task reports itself/);
+	assert.match(loud, /even if you end this turn first/);
 	const turn = statusBlock({
 		tasks: [task],
 		config: { ...DEFAULT_CONFIG, reportComplete: "turn" },
 		registry: store,
 		now: Date.now(),
 	});
-	assert.match(turn, /report themselves at the end of a turn/);
+	assert.match(turn, /at the end of the current turn/);
 	const quiet = statusBlock({
 		tasks: [task],
 		config: { ...DEFAULT_CONFIG, reportComplete: "off" },
 		registry: store,
 		now: Date.now(),
 	});
-	assert.match(quiet, /Finished tasks stay quiet/);
+	assert.match(quiet, /Nothing announces a backgrounded command when it ends/);
 	for (const text of [loud, turn, quiet]) {
 		assert.equal(text.includes("bg_wait"), false, "there is no bg_wait tool any more");
 	}

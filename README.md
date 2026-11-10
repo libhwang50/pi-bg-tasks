@@ -31,8 +31,8 @@ pi install -l ./pi-bg-tasks  # project (.pi/settings.json, after project trust)
 | Behaviour | Default |
 |---|---|
 | A foreground `bash` call is detached after | 20s |
-| Running tasks are reported to the model | at settle (end of the model's response) |
-| Finished tasks are reported to the model | at settle, waking a follow-up turn |
+| Running tasks are reported to the model | at settle, never shown in the transcript |
+| Finished tasks are reported to the model | at settle, and shown |
 | Concurrent background tasks per session | 8 |
 | Lifetime cap per background task | none |
 | Task logs | `<tmpdir>/pi-bg-tasks/<session-id>/bg-N.log`, deleted after 7 days |
@@ -80,8 +80,10 @@ breaks startup.
 // ~/.pi/agent/bg-tasks.json
 {
   "backgroundAfterSec": 45,
-  "reportRunning": "turn",
+  "reportRunning": "settle",
   "reportComplete": "settle",
+  "displayRunning": true,
+  "displayComplete": true,
   "batchWindowMs": 2000,
   "maxTasks": 6,
   "maxTaskSec": 1800,
@@ -94,8 +96,10 @@ breaks startup.
 |---|---|---|
 | `enabled` | bool | master switch; false leaves Pi's built-in bash untouched |
 | `backgroundAfterSec` | number | seconds before detaching; `0` disables automatic backgrounding |
-| `reportRunning` | `turn` \| `settle` \| `off` | when the model is told about tasks that are still running |
-| `reportComplete` | `turn` \| `settle` \| `off` | when the model is told about tasks that have finished |
+| `reportRunning` | `turn` \| `settle` \| `off` | when the model is told about tasks that are still running; never continues or wakes the model |
+| `reportComplete` | `turn` \| `settle` \| `off` | when a finished result reaches the model; either can start work |
+| `displayRunning` | bool | also show running-task status blocks in the transcript (the model gets them either way) |
+| `displayComplete` | bool | also show finished-task results in the transcript (the model gets them either way) |
 | `batchWindowMs` | number | ms spent gathering finished tasks into one report; `0` reports each as it lands |
 | `maxTasks` | number | concurrent *running* tasks; finished ones do not hold a slot, and `background: "now"` is still honoured past it |
 | `maxTaskSec` | number | hard lifetime cap per background task, `0` = no cap |
@@ -108,47 +112,48 @@ breaks startup.
 
 ### What reaches the model
 
-Two independent switches, because "tell me what is still running" and "tell me what finished" are
-different questions. They have the same three modes.
+Two independent switches, because "what is still running" and "what finished" are different questions.
+Both take the same three modes; only the second one can start work.
 
-`reportRunning` — awareness of **running** tasks:
+`reportRunning` — awareness of **running** tasks. None of these wake the model or ask it to keep
+going, so a twelve-minute build never loops the agent:
 
 | Mode | What happens |
 |---|---|
-| `turn` | a status block lands inside the current run, before the next model request — the same place a steering message lands |
-| `settle` | a status block lands when the model's response would end — the position of a follow-up message |
+| `turn` | the block is attached at the end of the current turn, so the model reads it before its next request — a request it was going to make anyway |
+| `settle` | the block is attached where the response would end, without asking for a continuation; the model reads it in a later run |
 | `off` | nothing proactive; the model and you pull status with the tools |
 
-`reportComplete` — awareness of **finished** tasks:
+A block placed at a boundary the run already reaches is context, not a wake-up: it is added to the
+conversation, and the model sees it if and when it makes another request. If the model stops, the run
+stops — `reportRunning` cannot hold it open, and a `watch`-style command that never ends costs
+nothing.
+
+`reportComplete` — awareness of **finished** tasks. A finished result is the one thing worth stopping
+the model for:
 
 | Mode | What happens |
 |---|---|
-| `turn` | a completion report lands at the end of every turn, inside the current run, before the next model request |
-| `settle` | a completion report lands when the run would settle: it goes into Pi's follow-up queue, so it reaches the model once its turn has ended and settled, or starts a turn of its own when the model is already idle. This is the wake-up path. |
-| `off` | finished results stay quiet; they only appear when the model asks with `bg_status` or `bg_output` |
+| `turn` | the result is attached at the end of the current turn, and the run is asked for the one request that reads it — attached to the last turn of a run, it would otherwise sit in the transcript unread. If the model has already settled when the task ends, the result starts a turn of its own. Never a loop: a result is marked delivered, so the next turn has none left to attach |
+| `settle` | the result goes through Pi's follow-up queue: it reaches the model once its turn has ended and settled, with a bounded number of continuations per run so it can act on the result, or starts a turn when the model is already idle |
+| `off` | results stay quiet; they appear only when the model asks with `bg_status` or `bg_output` |
+
+Every path that hands over a result also tells the model not to poll: a backgrounded command's result
+arrives on its own even if the model ends the turn, so waiting for it or re-running it is wasted work.
 
 The default pair (`settle` + `settle`) changes what the model does next without interrupting it.
-`reportRunning: "off"` plus `reportComplete: "settle"` is the minimal useful setting: the model hears
-about nothing until a command actually finishes. In one-shot modes (`-p`, `--mode json`) there is no
-later turn to wake: `turn` still injects into that run, while the settle path sends notices to stderr
-so stdout stays machine-readable.
+`reportRunning: "off"` is the quietest useful setting: the model hears about nothing until a command
+actually finishes. In one-shot modes (`-p`, `--mode json`) there is no later turn to wake: `turn`
+still injects into that run, while the settle path writes notices to stderr so stdout stays
+machine-readable.
 
-**Every path reports the whole set, not one task at a time.** A report always covers everything that
-finished since the previous one: three results arrive as one message naming all three, and a status
-block lists every finished task (only *running* rows are trimmed, by `statusMaxTasks`). For
-`reportComplete: "settle"`, `batchWindowMs` is how long a finished task waits so near-simultaneous
-finishes — a build fan-out, several test commands — share one message; the window opens at the first
-finish and later arrivals join it, so the wait stays bounded. `0` restores a report per task as it
-lands.
+### Who sees the blocks
 
-### Old config keys
-
-The previous keys still work, with a warning, and map onto the clearer pair:
-
-- `report` describes running-task reporting, so it becomes `reportRunning`. The old `complete` mode
-  becomes `reportRunning: "settle"` plus `reportComplete: "settle"`.
-- `wakeOnComplete: true` becomes `reportComplete: "settle"`; `false` becomes `reportComplete: "off"`.
-- The old boolean `reportRunning` becomes the `reportRunning` mode (`false` → `"off"`).
+`displayRunning` and `displayComplete` are separate because the model and you need different amounts of
+noise. The model always receives a block its mode asked for; `display` decides whether it is also
+printed. Defaults: finished results are shown (they are the news), running status is not (a build that
+prints every turn buries the conversation). The TUI widget and notifications are a third, unrelated
+channel, controlled by `ui`.
 
 ### Environment and flags
 
@@ -157,13 +162,13 @@ PI_BG_AFTER_SEC=45 PI_BG_REPORT_RUNNING=turn PI_BG_REPORT_COMPLETE=settle PI_BG_
 pi --bg-after 45 --bg-report-running turn --bg-report-complete settle --bg-batch-ms 0 --bg-off
 ```
 
-`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT_RUNNING`, `PI_BG_REPORT_COMPLETE`, `PI_BG_BATCH_MS`,
-`PI_BG_MAX_TASKS`, `PI_BG_TASK_TIMEOUT_SEC`, `PI_BG_STATUS_TAIL_BYTES`, `PI_BG_KEEP_ON_SHUTDOWN`,
-`PI_BG_UI`, `PI_BG_NEVER` (comma-separated regex sources), `PI_BG_CONFIG_FILE`.
-Old aliases `PI_BG_REPORT` and `PI_BG_WAKE` are still accepted.
+`PI_BG_DISABLE`, `PI_BG_AFTER_SEC`, `PI_BG_REPORT_RUNNING`, `PI_BG_REPORT_COMPLETE`,
+`PI_BG_DISPLAY_RUNNING`, `PI_BG_DISPLAY_COMPLETE`, `PI_BG_BATCH_MS`, `PI_BG_MAX_TASKS`,
+`PI_BG_TASK_TIMEOUT_SEC`, `PI_BG_STATUS_TAIL_BYTES`, `PI_BG_KEEP_ON_SHUTDOWN`, `PI_BG_UI`,
+`PI_BG_NEVER` (comma-separated regex sources), `PI_BG_CONFIG_FILE`.
 
 Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report-running <mode>`, `--bg-report-complete <mode>`,
-`--bg-batch-ms <ms>`. Old aliases `--bg-report`, `--bg-wake`, `--bg-no-wake` still work.
+`--bg-batch-ms <ms>`.
 
 ### In-session control
 
@@ -171,19 +176,17 @@ Flags: `--bg-off`, `--bg-after <seconds>`, `--bg-report-running <mode>`, `--bg-r
 thresholds, report modes — each with a short description.
 
 ```
-/bg list                 tasks of this session
-/bg <id>                 one-line summary
-/bg status <id>          status plus log tail
-/bg kill <id>            stop a task
-/bg clear                drop finished tasks from the list (logs are kept)
-/bg on | off             automatic backgrounding for this session
-/bg after <sec>          threshold for this session (0 disables)
-/bg report-running <mode>  running-task awareness for this session
-/bg report-complete <mode> finished-task awareness for this session
-/bg config               settings panel: arrows move, enter or space changes a value, esc closes
+/bg list                    tasks of this session
+/bg <id>                    one-line summary
+/bg status <id>             status plus log tail
+/bg kill <id>               stop a task
+/bg clear                   drop finished tasks from the list (logs are kept)
+/bg on | off                automatic backgrounding for this session
+/bg after <sec>             threshold for this session (0 disables)
+/bg report-running <mode>   running-task awareness for this session
+/bg report-complete <mode>  finished-task awareness for this session
+/bg config                  settings panel: arrows move, enter or space changes a value, esc closes
 ```
-
-The old `/bg report` and `/bg wake on | off` commands are still accepted as aliases.
 
 `/bg config` is built from the same list component Pi's own `/settings` uses, so it behaves like a
 settings screen rather than a printed block: each row shows the current value, booleans and enums cycle,
@@ -244,20 +247,23 @@ The unit tests use fake timers and a fake shell backend, so timing behaviour is 
 waiting: `test/exec.test.ts` covers the gate, `test/reporter.test.ts` covers who is told what and
 when, `test/policy.test.ts` the decision table, `test/registry.test.ts` log and tail handling.
 
-End-to-end smoke checks drive Pi's real UI in a pty (they need a working Pi install; only
-`--with-task` needs a model):
+End-to-end smoke checks drive Pi's real UI in a pty. `--settings` and `--commands` need only a
+working Pi install; the rest drive a model:
 
 ```bash
 pi -e . --print -p "run sleep 30 && echo hi, then read the task"   # headless path
 python3 scripts/tui-smoke.py --settings    # settings panel, Tab completion
 python3 scripts/tui-smoke.py --commands    # command and error paths, no model calls
 python3 scripts/tui-smoke.py --with-task   # a real command moves to the background
+python3 scripts/tui-smoke.py --wake        # a finished task reaches a settled model (settle path)
+python3 scripts/tui-smoke.py --wake-turn   # the same property through reportComplete: turn
+python3 scripts/tui-smoke.py --batch       # commands finishing together come back as one report
 ```
 
-The first two TUI scenarios are deterministic. `--with-task` is driven by a model, so it reads what
-the model was actually told from the session transcript (the tool result carrying a task id and log
-path, the `bg_*` tools used afterwards) and confirms `/bg kill` stopped the process, printing the
-tool calls for diagnosis if anything is off.
+The deterministic scenarios check the screen. The model-driven ones read the session transcript
+instead — the tool result carrying a task id, the notice, whether the model was woken and replied —
+because what matters is what the model was actually told, and print the tool calls for diagnosis when
+a check fails.
 
 ## Prior art
 

@@ -42,14 +42,10 @@ function flagValues(pi: ExtensionAPI): FlagValues {
 		const parsed = Number(after);
 		flags.afterSec = Number.isFinite(parsed) ? parsed : Number.NaN;
 	}
-	const report = pi.getFlag("bg-report");
-	if (typeof report === "string" && report.length > 0) flags.report = report;
 	const reportRunning = pi.getFlag("bg-report-running");
 	if (typeof reportRunning === "string" && reportRunning.length > 0) flags.reportRunning = reportRunning;
 	const reportComplete = pi.getFlag("bg-report-complete");
 	if (typeof reportComplete === "string" && reportComplete.length > 0) flags.reportComplete = reportComplete;
-	if (pi.getFlag("bg-wake") === true) flags.wake = true;
-	if (pi.getFlag("bg-no-wake") === true) flags.wake = false;
 	const batch = pi.getFlag("bg-batch-ms");
 	if (typeof batch === "string" && batch.length > 0) {
 		const parsed = Number(batch);
@@ -123,13 +119,6 @@ export default function (pi: ExtensionAPI): void {
 		type: "string",
 		description: `When finished tasks are reported to the model: ${REPORT_MODES.join(" | ")}.`,
 	});
-	// Old names are still accepted so existing invocations keep working.
-	pi.registerFlag("bg-report", {
-		type: "string",
-		description: `Alias for --bg-report-running: ${REPORT_MODES.join(" | ")}.`,
-	});
-	pi.registerFlag("bg-wake", { type: "boolean", description: "Alias for --bg-report-complete settle (wake the model with a result when a task finishes)." });
-	pi.registerFlag("bg-no-wake", { type: "boolean", description: "Alias for --bg-report-complete off (do not report finished tasks)." });
 	pi.registerFlag("bg-batch-ms", {
 		type: "string",
 		description: "Milliseconds spent gathering finished tasks into one report (0 reports each task as it lands).",
@@ -145,6 +134,9 @@ export default function (pi: ExtensionAPI): void {
 	let lastCtx: ExtensionContext | undefined;
 	let unsubscribeSettled: (() => void) | undefined;
 	let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+	// Whether a run is in progress right now, which decides where a finished result belongs: at a turn
+	// boundary inside the run, or as a turn of its own once the model has stopped.
+	let runActive = false;
 
 	/** Tools and the reporter ask for the registry instead of capturing one, so /new and /resume work. */
 	function currentRegistry(): TaskRegistry {
@@ -191,13 +183,35 @@ export default function (pi: ExtensionAPI): void {
 		wakeTimer = undefined;
 	}
 
+	/**
+	 * Whether a finished result may be handed to the model by itself at this moment.
+	 *
+	 * `reportComplete: "settle"` always may: that is what the follow-up queue is for.
+	 * `reportComplete: "turn"` is delivered inside the run at a turn boundary while one is going, and
+	 * only starts a turn of its own once the model has settled - which is what keeps a result that
+	 * arrives late from being stranded until some later request.
+	 */
+	function mayWakeNow(): boolean {
+		if (config.reportComplete === "off") return false;
+		return config.reportComplete === "settle" || !runActive;
+	}
+
 	/** One message for everything that has finished since the last one, then nothing is pending. */
 	function flushWake(): void {
 		cancelWakeFlush();
 		const ctx = lastCtx;
-		if (!ctx || config.reportComplete !== "settle" || !conversationalMode(ctx)) return;
+		if (!ctx || !conversationalMode(ctx)) return;
+		// A run is in progress and "turn" owns the report: its next turn boundary, or the one below at
+		// run end, delivers it. Nothing to do here.
+		if (!mayWakeNow()) return;
 		const draft = reporter.wakeBatch();
 		if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
+	}
+
+	/** Open the batching window. Later finishes join it instead of opening a new one. */
+	function armWakeWindow(): void {
+		if (wakeTimer !== undefined || config.batchWindowMs <= 0) return;
+		wakeTimer = setTimeout(flushWake, config.batchWindowMs);
 	}
 
 	/**
@@ -210,8 +224,7 @@ export default function (pi: ExtensionAPI): void {
 			flushWake();
 			return;
 		}
-		if (wakeTimer !== undefined) return;
-		wakeTimer = setTimeout(flushWake, config.batchWindowMs);
+		armWakeWindow();
 	}
 
 	function bindRegistryEvents(target: TaskRegistry): void {
@@ -227,9 +240,9 @@ export default function (pi: ExtensionAPI): void {
 					task.status === "completed" ? "info" : "warning",
 				);
 			}
-			// Wake-up: the results go into Pi's follow-up queue, so they reach the model once its turn has
-			// ended and settled, or start a turn when it is already idle.
-			if (config.reportComplete === "settle" && ctx && conversationalMode(ctx)) scheduleWakeFlush();
+			// A finished result is worth the model's attention: `reportComplete` decides whether it goes
+			// into Pi's follow-up queue, is attached to the current run, or stays quiet.
+			if (config.reportComplete !== "off" && ctx && conversationalMode(ctx)) scheduleWakeFlush();
 		});
 	}
 
@@ -272,7 +285,16 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("agent_start", (_event, ctx) => {
 		lastCtx = ctx;
+		runActive = true;
 		reporter.beginRun();
+	});
+
+	// The run has settled: nothing of ours is going to run again on its own. Under
+	// `reportComplete: "turn"` a result that finished too late for a turn boundary to carry it must not
+	// wait for some later request, so the window is opened here.
+	pi.on("agent_settled", () => {
+		runActive = false;
+		if (config.reportComplete === "turn" && (registry?.unreportedTerminal().length ?? 0) > 0) scheduleWakeFlush();
 	});
 
 	// Elapsed times are part of the widget, so refresh at turn boundaries rather than by timer.
@@ -282,10 +304,14 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	// report-running / report-complete = "turn": notices at the end of a turn, before the next request.
+	// A result attached here must be followed by the request that reads it: attaching it to the last
+	// turn of a run would leave it in the transcript unread. The marker makes this one request per
+	// batch, never a loop.
 	pi.on("turn_end", (event) => {
-		const drafts = reporter.turnDrafts();
+		const { drafts, resultsAttached } = reporter.turnDrafts();
 		if (drafts.length === 0) return;
-		return { entries: [...event.entries, ...drafts.map(toEntryDraft)] };
+		if (!resultsAttached || !event.context.canContinue) return { entries: [...event.entries, ...drafts.map(toEntryDraft)] };
+		return { entries: [...event.entries, ...drafts.map(toEntryDraft)], continue: true };
 	});
 
 	// End of the model's response: finished results reach the model here, with at most a bounded
@@ -295,8 +321,9 @@ export default function (pi: ExtensionAPI): void {
 		if (!conversationalMode(ctx)) return;
 		const report = reporter.settleReport({ canContinue: event.context.canContinue });
 		if (report.drafts.length === 0 && !report.requestContinue) return;
-		// The settle path has already delivered any finished results, so a pending wake flush is redundant.
-		cancelWakeFlush();
+		// The settle path just handed over the finished results, so a pending wake window is redundant.
+		// Under "turn" the window stays open: this path does not deliver them.
+		if (config.reportComplete === "settle") cancelWakeFlush();
 		return {
 			entries: [...event.entries, ...report.drafts.map(toEntryDraft)],
 			continue: event.continue === true || report.requestContinue,
@@ -430,34 +457,6 @@ export default function (pi: ExtensionAPI): void {
 					}
 					applyConfig({ ...config, reportComplete: mode as BgConfig["reportComplete"] });
 					ctx.ui.notify(`finished-task reporting set to "${mode}" for this session`, "info");
-					return;
-				}
-				case "report": {
-					// Old command name: report describes running tasks, now report-running.
-					const mode = parts[1];
-					if (!REPORT_MODES.includes(mode as (typeof REPORT_MODES)[number])) {
-						ctx.ui.notify(
-							`usage: /bg report-running <${REPORT_MODES.join(" | ")}> (old name: /bg report)`,
-							"warning",
-						);
-						return;
-					}
-					applyConfig({ ...config, reportRunning: mode as BgConfig["reportRunning"] });
-					ctx.ui.notify(`running-task reporting set to "${mode}" for this session (renamed to /bg report-running)`, "info");
-					return;
-				}
-				case "wake": {
-					// Old command name: wake was the boolean form of report-complete.
-					const value = parts[1];
-					if (value !== "on" && value !== "off") {
-						ctx.ui.notify(
-							"usage: /bg report-complete <turn | settle | off> (old name: /bg wake <on | off>)",
-							"warning",
-						);
-						return;
-					}
-					applyConfig({ ...config, reportComplete: value === "on" ? "settle" : "off" });
-					ctx.ui.notify(`finished-task reporting set to "${value === "on" ? "settle" : "off"}" for this session (renamed from /bg wake)`, "info");
 					return;
 				}
 				case "config": {

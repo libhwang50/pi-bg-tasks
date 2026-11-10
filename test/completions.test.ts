@@ -62,15 +62,19 @@ test("after suggests the current threshold first and other sensible ones", () =>
 test("the two report subcommands explain each mode as they complete it", () => {
 	const running = completeArgs("report-running ", context());
 	assert.deepEqual(values(running), ["report-running turn", "report-running settle", "report-running off"]);
-	assert.match(running[0]?.description ?? "", /inside the run, before the next model request/);
-	assert.match(running[1]?.description ?? "", /as a follow-up/);
+	// Every running mode has to say it does not keep the model going: that is the difference from a
+	// steering or follow-up message, and the reason a long build cannot loop the agent.
+	for (const item of running.slice(0, 2)) {
+		assert.match(item.description ?? "", /never continues or wakes the model/);
+	}
 	assert.match(running[2]?.description ?? "", /nothing about running tasks/);
 	assert.deepEqual(values(completeArgs("report-running s", context())), ["report-running settle"]);
 
 	const complete = completeArgs("report-complete ", context());
 	assert.deepEqual(values(complete), ["report-complete turn", "report-complete settle", "report-complete off"]);
-	assert.match(complete[0]?.description ?? "", /end of a turn/);
-	assert.match(complete[1]?.description ?? "", /waking a follow-up turn/);
+	assert.match(complete[0]?.description ?? "", /end of each turn/);
+	assert.match(complete[0]?.description ?? "", /wakes a stopped model/);
+	assert.match(complete[1]?.description ?? "", /wakes an idle model/);
 	assert.match(complete[2]?.description ?? "", /nothing about finished tasks/);
 	assert.deepEqual(values(completeArgs("report-complete o", context())), ["report-complete off"]);
 });

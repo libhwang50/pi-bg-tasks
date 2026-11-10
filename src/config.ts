@@ -28,22 +28,33 @@ export interface BgConfig {
 	 */
 	backgroundAfterSec: number;
 	/**
-	 * When the model is told about tasks that are still running:
-	 * - "turn": a status block at the end of every turn, before the next model request. This is where
-	 *   a steering message lands, so the model sees it inside the run it is already doing.
-	 * - "settle": a status block when the model's response would end, as a follow-up would.
+	 * When the model is told about tasks that are still running. Neither mode wakes or extends the
+	 * model: the block is attached to a boundary the run already reaches, and a run with nothing left
+	 * to do settles as it would have.
+	 * - "turn": attached at the end of the current turn, so the model reads it before its next request.
+	 * - "settle": attached when the response would end, without asking for a continuation.
 	 * - "off": never proactively; the model and the user pull status themselves.
 	 */
 	reportRunning: ReportMode;
 	/**
-	 * When the model is told about tasks that have finished:
-	 * - "turn": a completion report at the end of every turn, inside the current run.
-	 * - "settle": a completion report when the model's response would end; it goes through Pi's
-	 *   follow-up queue, so it starts a turn when the model is already idle. This is the wake-up path.
+	 * When the model is told about tasks that have finished. Both delivery modes can start work: a
+	 * finished result is the one thing worth waking the model for.
+	 * - "turn": attached at the end of the current turn, and the run is asked for the one request that
+	 *   reads it (attaching it to the last turn of a run would leave it unread). If the model has
+	 *   already settled when a task ends, the result starts a turn of its own instead.
+	 * - "settle": delivered when the run would settle, through Pi's follow-up queue, asking for a
+	 *   bounded number of continuations per run so the model can act on it.
 	 * - "off": never proactively; finished results stay quiet until the model asks with bg_status or
 	 *   bg_output.
 	 */
 	reportComplete: ReportMode;
+	/**
+	 * Show running-task status blocks in the transcript as well as handing them to the model. Off
+	 * keeps a long build from cluttering the conversation while the model still sees it.
+	 */
+	displayRunning: boolean;
+	/** Show finished-task notices in the transcript as well as handing them to the model. */
+	displayComplete: boolean;
 	/**
 	 * How long to gather finished tasks before reporting them, in milliseconds. Tasks that finish inside
 	 * one window are reported together, because the model acts on the set of results rather than on one
@@ -77,6 +88,8 @@ export const DEFAULT_CONFIG: BgConfig = {
 	backgroundAfterSec: 20,
 	reportRunning: "settle",
 	reportComplete: "settle",
+	displayRunning: false,
+	displayComplete: true,
 	batchWindowMs: 1500,
 	maxTasks: 8,
 	maxTaskSec: 0,
@@ -108,7 +121,15 @@ const NUMBER_FIELDS = [
 	"statusTailBytes",
 	"batchWindowMs",
 ] as const;
-const BOOLEAN_FIELDS = ["enabled", "keepOnShutdown", "keepForegroundLogs", "ui"] as const;
+const BOOLEAN_FIELDS = [
+	"enabled",
+	"displayRunning",
+	"displayComplete",
+	"keepOnShutdown",
+	"keepForegroundLogs",
+	"ui",
+] as const;
+const MODE_FIELDS = ["reportRunning", "reportComplete"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -120,7 +141,7 @@ function isReportMode(value: unknown): value is ReportMode {
 
 function applyModeValue(
 	value: unknown,
-	key: "reportRunning" | "reportComplete",
+	key: (typeof MODE_FIELDS)[number],
 	values: Record<string, unknown>,
 	warnings: string[],
 	where: string,
@@ -132,31 +153,6 @@ function applyModeValue(
 	values[key] = value;
 }
 
-/**
- * Apply the old `report` key. It described running-task reporting, so it maps onto `reportRunning`;
- * the removed `complete` mode also implies a finish report, so it maps onto `reportComplete`.
- */
-function applyLegacyReport(value: unknown, values: Record<string, unknown>, warnings: string[], where: string): void {
-	if (typeof value !== "string") {
-		warnings.push(`${where}: "report" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-		return;
-	}
-	if (value === "complete") {
-		if (values.reportRunning === undefined) values.reportRunning = "settle";
-		if (values.reportComplete === undefined) values.reportComplete = "settle";
-		warnings.push(
-			`${where}: "report": "complete" is not a mode any more; using reportRunning "settle" and reportComplete "settle".`,
-		);
-		return;
-	}
-	if (!isReportMode(value)) {
-		warnings.push(`${where}: "report" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-		return;
-	}
-	if (values.reportRunning === undefined) values.reportRunning = value;
-	warnings.push(`${where}: "report" is now "reportRunning"; using "${value}".`);
-}
-
 /** Validate one untrusted object into a partial config, collecting human-readable problems. */
 export function parseConfigValues(raw: unknown, source: string): ConfigLayer {
 	const values: Record<string, unknown> = {};
@@ -164,11 +160,6 @@ export function parseConfigValues(raw: unknown, source: string): ConfigLayer {
 	if (!isRecord(raw)) {
 		return { source, values: {}, warnings: [`${source}: expected a JSON object, ignored.`] };
 	}
-
-	let legacyReport: unknown;
-	let legacyWake: boolean | undefined;
-	let legacyRunningFlag: boolean | undefined;
-
 	for (const [key, value] of Object.entries(raw)) {
 		if ((NUMBER_FIELDS as readonly string[]).includes(key)) {
 			if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
@@ -186,27 +177,8 @@ export function parseConfigValues(raw: unknown, source: string): ConfigLayer {
 			}
 			continue;
 		}
-		if (key === "reportRunning") {
-			if (isReportMode(value)) {
-				values.reportRunning = value;
-			} else if (typeof value === "boolean") {
-				legacyRunningFlag = value;
-			} else {
-				warnings.push(`${source}: "reportRunning" must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-			}
-			continue;
-		}
-		if (key === "reportComplete") {
-			applyModeValue(value, "reportComplete", values, warnings, source);
-			continue;
-		}
-		if (key === "report") {
-			legacyReport = value;
-			continue;
-		}
-		if (key === "wakeOnComplete") {
-			if (typeof value === "boolean") legacyWake = value;
-			else warnings.push(`${source}: "wakeOnComplete" must be true or false, ignored.`);
+		if ((MODE_FIELDS as readonly string[]).includes(key)) {
+			applyModeValue(value, key as (typeof MODE_FIELDS)[number], values, warnings, source);
 			continue;
 		}
 		if (key === "neverBackground") {
@@ -234,20 +206,6 @@ export function parseConfigValues(raw: unknown, source: string): ConfigLayer {
 		}
 		warnings.push(`${source}: unknown setting "${key}", ignored.`);
 	}
-
-	if (legacyReport !== undefined) applyLegacyReport(legacyReport, values, warnings, source);
-	if (legacyWake !== undefined) {
-		if (values.reportComplete === undefined) values.reportComplete = legacyWake ? "settle" : "off";
-		warnings.push(`${source}: "wakeOnComplete" is now "reportComplete"; using "${String(values.reportComplete)}".`);
-	}
-	if (legacyRunningFlag !== undefined) {
-		if (values.reportRunning === undefined) {
-			const fromReport = isReportMode(legacyReport) ? legacyReport : "settle";
-			values.reportRunning = legacyRunningFlag ? fromReport : "off";
-		}
-		warnings.push(`${source}: "reportRunning" used to be a boolean; use the reportRunning mode instead.`);
-	}
-
 	return { source, values: values as Partial<BgConfig>, warnings };
 }
 
@@ -313,44 +271,15 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 	numeric("PI_BG_STATUS_TAIL_BYTES", "statusTailBytes");
 	numeric("PI_BG_BATCH_MS", "batchWindowMs");
 
-	// Old aliases first, then the clearer keys so the new names win when both are set.
-	const legacyReport = env.PI_BG_REPORT;
-	if (legacyReport !== undefined && legacyReport !== "") applyLegacyReport(legacyReport, values, warnings, "environment PI_BG_REPORT");
+	const mode = (name: string, key: (typeof MODE_FIELDS)[number]) => {
+		const raw = env[name];
+		if (raw === undefined || raw === "") return;
+		applyModeValue(raw, key, values, warnings, `environment ${name}`);
+	};
+	mode("PI_BG_REPORT_RUNNING", "reportRunning");
+	mode("PI_BG_REPORT_COMPLETE", "reportComplete");
 
-	const runningRaw = env.PI_BG_REPORT_RUNNING;
-	if (runningRaw !== undefined && runningRaw !== "") {
-		if (isReportMode(runningRaw)) {
-			values.reportRunning = runningRaw;
-		} else if (runningRaw === "true" || runningRaw === "1" || runningRaw === "yes" || runningRaw === "on") {
-			// Backward compatibility with the old boolean PI_BG_REPORT_RUNNING.
-			if (values.reportRunning === undefined) values.reportRunning = "settle";
-			warnings.push("environment PI_BG_REPORT_RUNNING: boolean true is legacy; use a mode instead.");
-		} else if (runningRaw === "false" || runningRaw === "0" || runningRaw === "no" || runningRaw === "off") {
-			values.reportRunning = "off";
-			warnings.push("environment PI_BG_REPORT_RUNNING: boolean false is legacy; use \"off\" instead.");
-		} else {
-			warnings.push(`environment PI_BG_REPORT_RUNNING: must be one of ${REPORT_MODES.join(", ")}, ignored.`);
-		}
-	}
-
-	const completeRaw = env.PI_BG_REPORT_COMPLETE;
-	if (completeRaw !== undefined && completeRaw !== "") {
-		applyModeValue(completeRaw, "reportComplete", values, warnings, "environment PI_BG_REPORT_COMPLETE");
-	}
-
-	const wakeRaw = env.PI_BG_WAKE;
-	if (wakeRaw !== undefined && wakeRaw !== "") {
-		const truthy = wakeRaw === "1" || wakeRaw === "true" || wakeRaw === "yes" || wakeRaw === "on";
-		const falsy = wakeRaw === "0" || wakeRaw === "false" || wakeRaw === "no" || wakeRaw === "off";
-		if (!truthy && !falsy) {
-			warnings.push("environment PI_BG_WAKE: expected a boolean, ignored.");
-		} else {
-			if (values.reportComplete === undefined) values.reportComplete = truthy ? "settle" : "off";
-			warnings.push(`environment PI_BG_WAKE is now PI_BG_REPORT_COMPLETE; using "${String(values.reportComplete)}".`);
-		}
-	}
-
-	const flag = (name: string, key: "enabled" | "keepOnShutdown" | "keepForegroundLogs" | "ui", invert = false) => {
+	const flag = (name: string, key: (typeof BOOLEAN_FIELDS)[number], invert = false) => {
 		const raw = env[name];
 		if (raw === undefined || raw === "") return;
 		const truthy = raw === "1" || raw === "true" || raw === "yes" || raw === "on";
@@ -362,6 +291,8 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 		values[key] = invert ? !truthy : truthy;
 	};
 	flag("PI_BG_DISABLE", "enabled", true);
+	flag("PI_BG_DISPLAY_RUNNING", "displayRunning");
+	flag("PI_BG_DISPLAY_COMPLETE", "displayComplete");
 	flag("PI_BG_KEEP_ON_SHUTDOWN", "keepOnShutdown");
 	flag("PI_BG_UI", "ui");
 
@@ -379,10 +310,8 @@ export function envLayer(env: NodeJS.ProcessEnv): ConfigLayer {
 export interface FlagValues {
 	off?: boolean;
 	afterSec?: number;
-	report?: string;
 	reportRunning?: string;
 	reportComplete?: string;
-	wake?: boolean;
 	batchMs?: number;
 }
 
@@ -395,16 +324,11 @@ export function flagLayer(flags: FlagValues): ConfigLayer {
 		if (Number.isFinite(flags.afterSec) && flags.afterSec >= 0) values.backgroundAfterSec = flags.afterSec;
 		else warnings.push("flag --bg-after: expected a number >= 0, ignored.");
 	}
-	if (flags.report !== undefined) applyLegacyReport(flags.report, values, warnings, "flag --bg-report");
 	if (flags.reportRunning !== undefined) {
 		applyModeValue(flags.reportRunning, "reportRunning", values, warnings, "flag --bg-report-running");
 	}
 	if (flags.reportComplete !== undefined) {
 		applyModeValue(flags.reportComplete, "reportComplete", values, warnings, "flag --bg-report-complete");
-	}
-	if (flags.wake !== undefined) {
-		if (values.reportComplete === undefined) values.reportComplete = flags.wake ? "settle" : "off";
-		warnings.push(`flag --bg-wake is now --bg-report-complete; using "${String(values.reportComplete)}".`);
 	}
 	if (flags.batchMs !== undefined) {
 		if (Number.isFinite(flags.batchMs) && flags.batchMs >= 0) values.batchWindowMs = flags.batchMs;

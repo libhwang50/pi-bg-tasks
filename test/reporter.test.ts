@@ -34,7 +34,8 @@ function harness(overrides: Partial<BgConfig> = {}, maxContinuations?: number) {
 test('reportRunning = "turn" adds one status block per turn while a task runs', () => {
 	const h = harness({ reportRunning: "turn", reportComplete: "off" });
 	const task = h.start("npm run build");
-	const drafts = h.reporter.turnDrafts();
+	const { drafts, resultsAttached } = h.reporter.turnDrafts();
+	assert.equal(resultsAttached, false, "a running block alone must not ask for another request");
 	assert.equal(drafts.length, 1);
 	assert.equal(drafts[0]?.customType, STATUS_MESSAGE_TYPE);
 	assert.equal(drafts[0]?.display, false, "repeated status blocks stay out of the visible transcript");
@@ -42,13 +43,13 @@ test('reportRunning = "turn" adds one status block per turn while a task runs', 
 
 	// Nothing to report once the task has finished and completions are off.
 	h.registry.finish(task, { status: "completed", exitCode: 0 });
-	assert.deepEqual(h.reporter.turnDrafts(), []);
+	assert.deepEqual(h.reporter.turnDrafts().drafts, []);
 });
 
 test('reportRunning = "settle" stays quiet during the run', () => {
 	const h = harness({ reportRunning: "settle" });
 	h.start("npm run build");
-	assert.deepEqual(h.reporter.turnDrafts(), [], "no per-turn spam in settle mode");
+	assert.deepEqual(h.reporter.turnDrafts().drafts, [], "no per-turn spam in settle mode");
 });
 
 test("reportComplete = settle delivers finished results and asks for one continuation", () => {
@@ -137,12 +138,15 @@ test('reportRunning = "settle" says once per run that tasks are still running', 
 test('reportComplete = "turn" reports a finished task at the end of a turn', () => {
 	const h = harness({ reportComplete: "turn", reportRunning: "off" });
 	const task = h.start("npm test");
-	assert.deepEqual(h.reporter.turnDrafts(), [], "nothing finished yet");
+	assert.deepEqual(h.reporter.turnDrafts().drafts, [], "nothing finished yet");
 	h.registry.finish(task, { status: "completed", exitCode: 0 });
-	const drafts = h.reporter.turnDrafts();
-	assert.equal(drafts.length, 1);
-	assert.match(String(drafts[0]?.content), /bg-1 completed/);
-	assert.deepEqual(h.reporter.turnDrafts(), [], "the result is not repeated");
+	const first = h.reporter.turnDrafts();
+	assert.equal(first.drafts.length, 1);
+	assert.match(String(first.drafts[0]?.content), /bg-1 completed/);
+	assert.equal(first.resultsAttached, true, "a result needs the request that reads it");
+	const again = h.reporter.turnDrafts();
+	assert.deepEqual(again.drafts, [], "the result is not repeated");
+	assert.equal(again.resultsAttached, false, "so it cannot ask twice");
 	assert.equal(h.reporter.wakeBatch(), undefined, "turn does not wake a follow-up turn");
 });
 
@@ -155,7 +159,7 @@ test("reportComplete = settle hands over a finished task once, and nothing repea
 	assert.ok(draft);
 	assert.match(String(draft?.content), /bg-1 completed/);
 	// Handed over as soon as it finished, so neither the turn block nor settle repeats it.
-	assert.deepEqual(h.reporter.turnDrafts(), []);
+	assert.deepEqual(h.reporter.turnDrafts().drafts, []);
 	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
 });
 
@@ -198,7 +202,7 @@ test("off and off is silent: nothing proactive at all", () => {
 	const h = harness({ reportRunning: "off", reportComplete: "off" });
 	const task = h.start("npm test");
 	h.registry.finish(task, { status: "failed", exitCode: 7 });
-	assert.deepEqual(h.reporter.turnDrafts(), []);
+	assert.deepEqual(h.reporter.turnDrafts().drafts, []);
 	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
 	assert.equal(h.reporter.wakeBatch(), undefined);
 });
@@ -206,9 +210,46 @@ test("off and off is silent: nothing proactive at all", () => {
 test("disabling the extension disables all reporting", () => {
 	const h = harness({ reportRunning: "turn", reportComplete: "settle", enabled: false });
 	h.start("npm test");
-	assert.deepEqual(h.reporter.turnDrafts(), []);
+	assert.deepEqual(h.reporter.turnDrafts().drafts, []);
 	assert.deepEqual(h.reporter.settleReport({ canContinue: true }).drafts, []);
 	assert.equal(h.reporter.wakeBatch(), undefined);
+});
+
+test("the two display switches decide who else sees a block", () => {
+	const visible = harness({ reportRunning: "turn", reportComplete: "turn", displayRunning: true, displayComplete: true });
+	visible.start("npm run build");
+	const shown = visible.reporter.turnDrafts().drafts;
+	assert.equal(shown.length, 1);
+	assert.equal(shown[0]?.display, true, "the running block is in the transcript as well");
+
+	const hidden = harness({ reportRunning: "settle", reportComplete: "settle", displayRunning: false, displayComplete: false });
+	const task = hidden.start("npm test");
+	hidden.registry.finish(task, { status: "completed", exitCode: 0 });
+	const quiet = hidden.reporter.settleReport({ canContinue: true });
+	assert.equal(quiet.drafts.length, 1, "the model is still told");
+	assert.equal(quiet.drafts[0]?.display, false, "the transcript is not");
+});
+
+test('a running task never extends the run, whichever running mode is on', () => {
+	for (const reportRunning of ["turn", "settle"] as const) {
+		const h = harness({ reportRunning, reportComplete: "off" });
+		h.start("npm run build");
+		assert.equal(h.reporter.settleReport({ canContinue: true }).requestContinue, false, `${reportRunning} does not ask for more`);
+		h.reporter.beginRun();
+		assert.equal(h.reporter.settleReport({ canContinue: true }).requestContinue, false, `${reportRunning} does not loop`);
+		assert.ok(h.reporter.turnDrafts().drafts.length <= 1, `${reportRunning} adds at most one block per turn`);
+	}
+});
+
+test('reportComplete = "turn" also reaches a model that has already settled', () => {
+	const h = harness({ reportComplete: "turn", reportRunning: "off" });
+	const task = h.start("npm test");
+	// The run settled without ever reaching a turn boundary that could carry the result.
+	h.registry.finish(task, { status: "completed", exitCode: 0 });
+	const draft = h.reporter.wakeBatch();
+	assert.ok(draft, "the result is not stranded until some later request");
+	assert.match(String(draft?.content), /bg-1 completed/);
+	assert.deepEqual(h.reporter.turnDrafts().drafts, [], "and it is not delivered twice");
 });
 
 test("a task that never reached the background is never reported", () => {

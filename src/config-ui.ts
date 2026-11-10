@@ -45,15 +45,17 @@ interface RowDef {
 	describe?: (config: BgConfig) => string;
 }
 
+// What each mode does, in one line. The running modes deliberately say what they do not do: a
+// reader who thinks a status block wakes the model will expect a build to loop the agent forever.
 const RUNNING_MEANING: Record<ReportMode, string> = {
-	turn: "a status block inside the run, before the next model request",
-	settle: "a status block when the response ends, as a follow-up",
+	turn: "a status block at the end of each turn; it never continues or wakes the model",
+	settle: "a status block when the response ends; it never continues or wakes the model",
 	off: "nothing about running tasks; pull with bg_status",
 };
 
 const COMPLETE_MEANING: Record<ReportMode, string> = {
-	turn: "a result notice at the end of a turn, inside the current run",
-	settle: "a result notice when the response ends, waking a follow-up turn",
+	turn: "a result at the end of each turn, with the request that reads it; wakes a stopped model",
+	settle: "a result when the response ends, with a bounded continuation; wakes an idle model",
 	off: "nothing about finished tasks; pull with bg_status or bg_output",
 };
 
@@ -85,6 +87,18 @@ const ROWS: readonly RowDef[] = [
 		description: "how the model hears about tasks that have finished",
 		kind: "report",
 		describe: (config) => COMPLETE_MEANING[config.reportComplete],
+	},
+	{
+		id: "displayRunning",
+		label: "Show running blocks to you",
+		description: "the model gets them either way; off keeps a long build out of your transcript",
+		kind: "bool",
+	},
+	{
+		id: "displayComplete",
+		label: "Show finished notices to you",
+		description: "the model gets them either way; off keeps results out of your transcript",
+		kind: "bool",
 	},
 	{
 		id: "batchWindowMs",

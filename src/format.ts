@@ -100,14 +100,29 @@ export function statusBlock(options: StatusBlockOptions): string {
 	if (running.length > maxRows) {
 		lines.push(`(${running.length - maxRows} running tasks omitted; use bg_status to list them.)`);
 	}
-	const finishGuidance =
-		config.reportComplete === "off"
-			? "Finished tasks stay quiet: check them with bg_status or bg_output."
-			: config.reportComplete === "turn"
-				? "Finished tasks report themselves at the end of a turn, so do not start a backgrounded command again."
-				: "A finished task reports itself, so do not start a backgrounded command again.";
-	lines.push("Use bg_output to read a log and bg_kill to stop a task. " + finishGuidance);
+	lines.push("Use bg_output to read a log and bg_kill to stop a task. " + finishGuidance(config.reportComplete));
 	return lines.join("\n");
+}
+
+/**
+ * What to tell the model about results it will or will not hear on its own. Kept in one place because
+ * the tool result, the status block, and the tool description must say the same thing: a model that
+ * believes it has to poll will spin on a task that was going to announce itself.
+ */
+export function finishGuidance(reportComplete: ReportMode): string {
+	if (reportComplete === "off") {
+		return "Nothing announces a backgrounded command when it ends: check it with bg_status or bg_output.";
+	}
+	if (reportComplete === "turn") {
+		return (
+			"You are told when a backgrounded command finishes, at the end of the current turn or as soon as it " +
+			"ends if you have already stopped. Do not poll it, wait for it, or run it again."
+		);
+	}
+	return (
+		"You are told when a backgrounded command finishes, even if you end this turn first. " +
+		"Do not poll it, wait for it, or run it again."
+	);
 }
 
 /** Notice appended to a tool result when the command was moved to the background. */
@@ -122,13 +137,8 @@ export function backgroundNotice(task: BgTask, now: number, reportComplete: Repo
 		head,
 		`command: ${commandLabel(task.command)}`,
 		`log file: ${task.outputPath}`,
-		`The command keeps running without blocking. Check it with bg_status / bg_output / bg_kill, passing task id "${task.id}"${
-			reportComplete === "off"
-				? " — nothing will announce it when it ends."
-				: reportComplete === "turn"
-					? "; its result will be reported at the end of a turn."
-					: "; its result will reach you when it finishes."
-		}`,
+		"The command keeps running without blocking, and this call is not tied to it.",
+		finishGuidance(reportComplete) + ` Task id for all three tools: "${task.id}".`,
 	].join("\n");
 }
 
