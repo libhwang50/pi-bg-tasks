@@ -285,7 +285,7 @@ tested.
 
 ## Generative AI disclosure
 
-This Pi extension was created by locally hosted Qwen3.8-Flash-Next.
+This Pi extension was created by locally hosted Mistral 5 Nano and Qwen3.8-Flash-Next.
 
 ## License
 
