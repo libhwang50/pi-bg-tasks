@@ -129,13 +129,19 @@ conversation, and the model sees it if and when it makes another request. If the
 stops — `reportRunning` cannot hold it open, and a `watch`-style command that never ends costs
 nothing.
 
+A finished result is never left in that position. It is delivered somewhere a request follows — a turn
+boundary that asks for the request that reads it, the end of the response as a message the model is
+asked about, or a turn of its own once the run has settled. A task that ends while the model is writing
+its last answer is therefore still acted on, instead of sitting in the transcript below a reply that has
+already ended the run.
+
 `reportComplete` — awareness of **finished** tasks. A finished result is the one thing worth stopping
 the model for:
 
 | Mode | What happens |
 |---|---|
 | `turn` | the result is attached at the end of the current turn, and the run is asked for the one request that reads it — attached to the last turn of a run, it would otherwise sit in the transcript unread. If the model has already settled when the task ends, the result starts a turn of its own. Never a loop: a result is marked delivered, so the next turn has none left to attach |
-| `settle` | the result goes through Pi's follow-up queue: it reaches the model once its turn has ended and settled, with a bounded number of continuations per run so it can act on the result, or starts a turn when the model is already idle |
+| `settle` | the result is delivered where the response would end, as a message the model is then asked about — a bounded number of times per run (two today). Past that the notice still goes into the transcript, to be read in the model's next run; if the run has already ended when the command finishes, the result starts a turn of its own |
 | `off` | results stay quiet; they appear only when the model asks with `bg_status` or `bg_output` |
 
 Every path that hands over a result also tells the model not to poll: a backgrounded command's result
@@ -257,13 +263,18 @@ python3 scripts/tui-smoke.py --commands    # command and error paths, no model c
 python3 scripts/tui-smoke.py --with-task   # a real command moves to the background
 python3 scripts/tui-smoke.py --wake        # a finished task reaches a settled model (settle path)
 python3 scripts/tui-smoke.py --wake-turn   # the same property through reportComplete: turn
+python3 scripts/tui-smoke.py --mid-response # a task ending mid-answer still gets a request that reads it
 python3 scripts/tui-smoke.py --batch       # commands finishing together come back as one report
 ```
 
 The deterministic scenarios check the screen. The model-driven ones read the session transcript
-instead — the tool result carrying a task id, the notice, whether the model was woken and replied —
-because what matters is what the model was actually told, and print the tool calls for diagnosis when
-a check fails.
+instead — the tool result carrying a task id, the notice, and whether a request followed the notice —
+because what matters is what the model was actually told, and they print the entries after the notice
+when a check fails. They need a model that answers promptly; point them at another one with
+`--model <name>` (extra arguments after the scenario flag are passed to `pi`), and note that some
+providers refuse new sessions on free routes until data sharing is confirmed in their dashboard. `--mid-response` covers the case that is easy to get wrong: a task that ends while
+the model is writing its last answer has to be delivered somewhere a request follows it, not attached
+below a reply that has already ended the run.
 
 ## Prior art
 

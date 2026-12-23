@@ -42,8 +42,9 @@ export interface BgConfig {
 	 * - "turn": attached at the end of the current turn, and the run is asked for the one request that
 	 *   reads it (attaching it to the last turn of a run would leave it unread). If the model has
 	 *   already settled when a task ends, the result starts a turn of its own instead.
-	 * - "settle": delivered when the run would settle, through Pi's follow-up queue, asking for a
-	 *   bounded number of continuations per run so the model can act on it.
+	 * - "settle": delivered when the response would end, as a message the model is then asked about,
+	 *   a bounded number of times per run. Past that the notice still goes into the transcript, and a
+	 *   run that has already settled gets a turn of its own instead.
 	 * - "off": never proactively; finished results stay quiet until the model asks with bg_status or
 	 *   bg_output.
 	 */

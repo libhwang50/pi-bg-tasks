@@ -224,7 +224,7 @@ def scenario_task(pi):
             if name == "bash" and marker in str(args.get("command", "")):
                 bash_args = args
         for text in results:
-            found = re.search(r"task id (bg-\d+)", text)
+            found = re.search(r'task id.*?(bg-\d+)', text, re.I)
             if found and "log file" in text:
                 task_id, notice = found.group(1), text
                 break
@@ -337,7 +337,7 @@ def scenario_wake(pi, label="wake"):
         session = newest_session(os.getcwd())
         for kind, text in transcript_order(session):
             if kind == "toolResult":
-                found = re.search(r"task id (bg-\d+)", text)
+                found = re.search(r'task id.*?(bg-\d+)', text, re.I)
                 if found:
                     task_id = found.group(1)
                     break
@@ -366,7 +366,7 @@ def scenario_wake(pi, label="wake"):
             time.sleep(2.0)
     settled_first = any(kind == "assistant" for kind, _ in entries[notice_at - 1 : notice_at]) if notice_at > 0 else False
     pi.keys("/exit", 3.0)
-    result_at = next((i for i, (kind, text) in enumerate(entries) if kind == "toolResult" and f"task id {task_id}" in text), -1)
+    result_at = next((i for i, (kind, text) in enumerate(entries) if kind == "toolResult" and re.search(r'task id.*?' + re.escape(task_id), text, re.I)), -1)
     print(f"[{label}] session:", session)
     print(f"[{label}] task:", task_id, "tool result entry:", result_at, "notice entry:", notice_at, "entries:", len(entries))
     checks = [
@@ -376,6 +376,84 @@ def scenario_wake(pi, label="wake"):
         ("the model was woken and replied", replied_after),
     ]
     result = report(label, checks, problems_in(pi.screen()))
+    if result:
+        print("--- entries after the notice ---")
+        for kind, text in entries[notice_at:] if notice_at >= 0 else []:
+            print(f"{kind}: {' '.join(text.split())[:160]!r}")
+    return result
+
+
+def scenario_mid_response(pi):
+    """A task that finishes while the model is still composing its answer must still be continued."""
+    marker = "SMOKE_MID_TASK"
+    subprocess.run(["pkill", "-f", marker], capture_output=True)
+    pi.keys(
+        'Step 1: call the bash tool with exactly these arguments: {"command": "sleep 6 && echo '
+        'SMOKE_MID_TASK"}. Do not set background or run_in_background. '
+        "Step 2: after that tool result comes back, write a 120-word explanation of how background task "
+        "reporting should work in a coding agent. Do not run any other command, and do not check on the "
+        "task while you write. If you are ever told a background command finished, reply with exactly the "
+        "word NOTICED and nothing else.",
+        3.0,
+    )
+
+    session, task_id = "", ""
+    deadline = time.time() + 150
+    while time.time() < deadline and not task_id:
+        session = newest_session(os.getcwd())
+        for kind, text in transcript_order(session):
+            if kind == "toolResult":
+                found = re.search(r'task id.*?(bg-\d+)', text, re.I)
+                if found:
+                    task_id = found.group(1)
+                    break
+        if task_id:
+            break
+        time.sleep(1.0)
+
+    # The task ends ~6s in, which is while the long answer is still being written.
+    entries, notice_at = [], -1
+    while time.time() < deadline + 120:
+        entries = transcript_order(session)
+        for index, (_, text) in enumerate(entries):
+            if f"Background task {task_id}" in text:
+                notice_at = index
+                break
+        if notice_at >= 0:
+            break
+        time.sleep(2.0)
+    # Being continued means another request: the model must see the notice, not only the transcript.
+    # A local model can take a while to answer, so this wait is generous.
+    continued = False
+    cont_deadline = time.time() + 180
+    while notice_at >= 0 and not continued and time.time() < cont_deadline:
+        entries = transcript_order(session)
+        continued = any(kind == "assistant" for kind, _ in entries[notice_at + 1 :])
+        if not continued:
+            time.sleep(2.0)
+    pi.keys("/exit", 3.0)
+    # A slow model may still be answering when the session closes: its reply is written when it is
+    # interrupted. Poll for that write, because a request that started is what is being tested.
+    close_deadline = time.time() + 30
+    while time.time() < close_deadline:
+        entries = transcript_order(session)
+        notice_at = next((i for i, (_, text) in enumerate(entries) if f"Background task {task_id}" in text), -1)
+        if notice_at >= 0 and any(kind == "assistant" for kind, _ in entries[notice_at + 1 :]):
+            break
+        time.sleep(2.0)
+    # What the model did after the notice: said it saw it, or used the result. Either one proves the
+    # notice reached a request rather than sitting below the reply that ended the run.
+    after = " ".join(f"{kind} {text}" for kind, text in entries[notice_at + 1 :]) if notice_at >= 0 else ""
+    flat = re.sub(r"\s+", " ", after)
+    print(f"[mid-response] session: {session}")
+    print(f"[mid-response] task: {task_id} notice entry: {notice_at} entries: {len(entries)}")
+    checks = [
+        ("the command went to the background", task_id != ""),
+        ("the finished task reached the session", notice_at >= 0),
+        ("the model was continued after the notice", continued),
+        ("the model acted on the notice", any(h in flat for h in ("NOTICED", "bg_output", "bg_status", "SMOKE_MID_TASK"))),
+    ]
+    result = report("mid-response", checks, problems_in(pi.screen()))
     if result:
         print("--- entries after the notice ---")
         for kind, text in entries[notice_at:] if notice_at >= 0 else []:
@@ -403,7 +481,7 @@ def scenario_batch(pi):
         for kind, text in transcript_order(session):
             if kind != "toolResult":
                 continue
-            for found in re.finditer(r"task id (bg-\d+)", text):
+            for found in re.finditer(r'task id.*?(bg-\d+)', text, re.I):
                 if found.group(1) not in ids:
                     ids.append(found.group(1))
         if len(ids) >= 2:
@@ -440,7 +518,7 @@ def scenario_batch(pi):
 
 def main():
     argv = sys.argv[1:]
-    scenario_flags = ("--settings", "--with-task", "--commands", "--wake", "--wake-turn", "--batch")
+    scenario_flags = ("--settings", "--with-task", "--commands", "--wake", "--wake-turn", "--mid-response", "--batch")
     chosen = [flag for flag in scenario_flags if flag in argv]
     chosen_name = {
         "--settings": "settings",
@@ -448,6 +526,7 @@ def main():
         "--commands": "commands",
         "--wake": "wake",
         "--wake-turn": "wake-turn",
+        "--mid-response": "mid-response",
         "--batch": "batch",
     }[chosen[0]]
     scenario = chosen_name
@@ -474,6 +553,11 @@ def main():
         os.environ["PI_BG_AFTER_SEC"] = "3"
         os.environ["PI_BG_REPORT_RUNNING"] = "off"
         os.environ["PI_BG_REPORT_COMPLETE"] = "turn"
+    if scenario == "mid-response":
+        # The task ends while the model is writing; only report-complete is in play.
+        os.environ["PI_BG_AFTER_SEC"] = "3"
+        os.environ["PI_BG_REPORT_RUNNING"] = "off"
+        os.environ["PI_BG_REPORT_COMPLETE"] = "settle"
     if scenario == "batch":
         # Two commands finish together; the window is wide enough to cover a slow model.
         os.environ["PI_BG_AFTER_SEC"] = "3"
@@ -487,6 +571,7 @@ def main():
         "task": scenario_task,
         "wake": scenario_wake,
         "wake-turn": lambda pi: scenario_wake(pi, "wake-turn"),
+        "mid-response": scenario_mid_response,
         "batch": scenario_batch,
     }
     failed = handlers[scenario](pi)

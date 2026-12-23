@@ -20,7 +20,7 @@ import { reportMeaning } from "./src/config-ui.ts";
 import { openSettingsPanel, settingsText } from "./src/settings-panel.ts";
 import { BG_SUBCOMMANDS, completeArgs } from "./src/completions.ts";
 import { isTerminal, TaskRegistry, type BgTask } from "./src/registry.ts";
-import { StatusReporter, type ReportDraft } from "./src/reporter.ts";
+import { mayDeliverFromWindow, StatusReporter, type ReportDraft } from "./src/reporter.ts";
 import { createBgTools } from "./src/tools.ts";
 import { createBackgroundingBashTool } from "./src/bash-tool.ts";
 import { commandLabel, formatDuration, statusWord, widgetLines } from "./src/format.ts";
@@ -136,7 +136,6 @@ export default function (pi: ExtensionAPI): void {
 	let wakeTimer: ReturnType<typeof setTimeout> | undefined;
 	// Whether a run is in progress right now, which decides where a finished result belongs: at a turn
 	// boundary inside the run, or as a turn of its own once the model has stopped.
-	let runActive = false;
 
 	/** Tools and the reporter ask for the registry instead of capturing one, so /new and /resume work. */
 	function currentRegistry(): TaskRegistry {
@@ -183,27 +182,14 @@ export default function (pi: ExtensionAPI): void {
 		wakeTimer = undefined;
 	}
 
-	/**
-	 * Whether a finished result may be handed to the model by itself at this moment.
-	 *
-	 * `reportComplete: "settle"` always may: that is what the follow-up queue is for.
-	 * `reportComplete: "turn"` is delivered inside the run at a turn boundary while one is going, and
-	 * only starts a turn of its own once the model has settled - which is what keeps a result that
-	 * arrives late from being stranded until some later request.
-	 */
-	function mayWakeNow(): boolean {
-		if (config.reportComplete === "off") return false;
-		return config.reportComplete === "settle" || !runActive;
-	}
-
 	/** One message for everything that has finished since the last one, then nothing is pending. */
 	function flushWake(): void {
 		cancelWakeFlush();
 		const ctx = lastCtx;
 		if (!ctx || !conversationalMode(ctx)) return;
-		// A run is in progress and "turn" owns the report: its next turn boundary, or the one below at
-		// run end, delivers it. Nothing to do here.
-		if (!mayWakeNow()) return;
+		// Only an idle session is woken by the window. While a run is going its own boundaries deliver,
+		// and they are the places a request follows: see `mayDeliverFromWindow`.
+		if (!mayDeliverFromWindow(config.reportComplete, ctx.isIdle())) return;
 		const draft = reporter.wakeBatch();
 		if (draft) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
 	}
@@ -285,16 +271,14 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("agent_start", (_event, ctx) => {
 		lastCtx = ctx;
-		runActive = true;
 		reporter.beginRun();
 	});
 
-	// The run has settled: nothing of ours is going to run again on its own. Under
-	// `reportComplete: "turn"` a result that finished too late for a turn boundary to carry it must not
-	// wait for some later request, so the window is opened here.
+	// The run has settled: no boundary of ours is going to run again. Anything still unreported
+	// finished too late for one to carry it, so the window opens here and the result starts a turn of
+	// its own instead of waiting for some later request.
 	pi.on("agent_settled", () => {
-		runActive = false;
-		if (config.reportComplete === "turn" && (registry?.unreportedTerminal().length ?? 0) > 0) scheduleWakeFlush();
+		if (config.reportComplete !== "off" && (registry?.unreportedTerminal().length ?? 0) > 0) scheduleWakeFlush();
 	});
 
 	// Elapsed times are part of the widget, so refresh at turn boundaries rather than by timer.
@@ -304,30 +288,36 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	// report-running / report-complete = "turn": notices at the end of a turn, before the next request.
-	// A result attached here must be followed by the request that reads it: attaching it to the last
-	// turn of a run would leave it in the transcript unread. The marker makes this one request per
-	// batch, never a loop.
+	// The reporter only attaches a result when a request follows it, and says so with `resultsAttached`
+	// - one request per batch, never a loop.
 	pi.on("turn_end", (event) => {
-		const { drafts, resultsAttached } = reporter.turnDrafts();
+		const { drafts, resultsAttached } = reporter.turnDrafts({ canContinue: event.context.canContinue });
 		if (drafts.length === 0) return;
-		if (!resultsAttached || !event.context.canContinue) return { entries: [...event.entries, ...drafts.map(toEntryDraft)] };
-		return { entries: [...event.entries, ...drafts.map(toEntryDraft)], continue: true };
+		return {
+			entries: [...event.entries, ...drafts.map(toEntryDraft)],
+			continue: event.continue === true || resultsAttached,
+		};
 	});
 
-	// End of the model's response: finished results reach the model here, with at most a bounded
-	// number of extra continuations. Single-shot modes already received the stderr notification, so
-	// nothing is appended and no extra turn is forced.
+	// End of the model's response: finished results are handed over here as messages the model is asked
+	// about, a bounded number of times per run. Single-shot modes already received the stderr
+	// notification, so nothing is appended and no extra turn is forced there.
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (!conversationalMode(ctx)) return;
-		const report = reporter.settleReport({ canContinue: event.context.canContinue });
-		if (report.drafts.length === 0 && !report.requestContinue) return;
+		const report = reporter.settleReport();
+		if (report.results.length === 0 && report.status.length === 0) return;
 		// The settle path just handed over the finished results, so a pending wake window is redundant.
 		// Under "turn" the window stays open: this path does not deliver them.
 		if (config.reportComplete === "settle") cancelWakeFlush();
-		return {
-			entries: [...event.entries, ...report.drafts.map(toEntryDraft)],
-			continue: event.continue === true || report.requestContinue,
-		};
+		const entries = [...event.entries, ...report.status.map(toEntryDraft)];
+		for (const draft of report.results) {
+			// Queue it rather than attach it: at this boundary the transcript ends with the model's own
+			// reply, so an attached block is never read - a queued message is what continues the run.
+			// Out of budget the block still lands in the transcript, for the model's next run.
+			if (report.handOff) pi.sendMessage(draft, { triggerTurn: true, deliverAs: "followUp" });
+			else entries.push(toEntryDraft(draft));
+		}
+		return { entries, continue: event.continue === true };
 	});
 
 	pi.registerCommand("bg", {

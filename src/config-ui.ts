@@ -55,7 +55,7 @@ const RUNNING_MEANING: Record<ReportMode, string> = {
 
 const COMPLETE_MEANING: Record<ReportMode, string> = {
 	turn: "a result at the end of each turn, with the request that reads it; wakes a stopped model",
-	settle: "a result when the response ends, with a bounded continuation; wakes an idle model",
+	settle: "a result the model is asked about when its response ends; bounded per run; wakes a stopped model",
 	off: "nothing about finished tasks; pull with bg_status or bg_output",
 };
 

@@ -7,8 +7,11 @@
  *   one asks for a continuation: a status block is attached to work the model was already going to do,
  *   so a long build cannot keep the agent spinning.
  * - `reportComplete` decides when a finished result is handed over ("turn" inside the current run,
- *   "settle" through the follow-up queue, "off" never proactively). Results are the one thing worth
- *   waking the model for, so this switch may extend a run or start one.
+ *   "settle" at the end of the response, "off" never proactively). Results are the one thing worth
+ *   waking the model for, so this switch may extend a run or start one. A result is only ever handed
+ *   over where a request follows it: a boundary that can ask for one, or a turn of its own after the
+ *   run settles. Pushing it into Pi's queue from a timer is not enough - the run may already have
+ *   passed the point where that queue is read.
  *
  * `displayRunning` / `displayComplete` decide whether those blocks are also shown to the user; the
  * model receives them either way.
@@ -17,7 +20,7 @@
  * unit testable. It never throws: reporting must not break a run.
  */
 
-import type { BgConfig } from "./config.ts";
+import type { BgConfig, ReportMode } from "./config.ts";
 import { isTerminal, type BgTask, type TaskRegistry } from "./registry.ts";
 import { completionReport, statusBlock } from "./format.ts";
 
@@ -37,9 +40,29 @@ export interface ReporterDeps {
 	maxContinuations?: number;
 }
 
+/**
+ * Whether the batching window may hand finished results over on its own right now.
+ *
+ * Only when the session is idle, so delivery starts a turn the model will read. While a run is going the
+ * boundaries decide instead: a message pushed into Pi's queue from a timer can land behind the point in
+ * the run where that queue is drained, and then nothing ever reads it - while a boundary is attached
+ * just before a request, or hands the result over in a message the run goes on to answer.
+ */
+export function mayDeliverFromWindow(reportComplete: ReportMode, idle: boolean): boolean {
+	return reportComplete !== "off" && idle;
+}
+
 export interface SettleReport {
-	drafts: ReportDraft[];
-	requestContinue: boolean;
+	/** Finished results. The caller hands these over in a message the run goes on to answer. */
+	results: ReportDraft[];
+	/** Running-task status. The caller attaches these and asks for nothing. */
+	status: ReportDraft[];
+	/**
+	 * Whether this run still has room in its budget to be handed the results. Handing them over *is*
+	 * the continuation - the message is what makes the run ask again - so this replaces asking the
+	 * boundary for one. Out of budget the results still go to the transcript, to be read next run.
+	 */
+	handOff: boolean;
 }
 
 export class StatusReporter {
@@ -99,20 +122,24 @@ export class StatusReporter {
 	/**
 	 * End of a turn, inside the current run.
 	 *
-	 * A running-task block never asks for a continuation: the run is already continuing, or the model
-	 * has decided to stop. A *result* does ask, because attaching it to the turn that ends the run
-	 * would otherwise leave it unread: `resultsAttached` is what tells the caller to ask for the one
-	 * request that shows it. Nothing loops - the results are marked reported here, so a following turn
-	 * has none left to attach.
+	 * A running-task block never asks for a continuation: the run is already continuing, or the model has
+	 * decided to stop, and either way the model reads the block in its next run.
+	 *
+	 * A result is only attached when the boundary is followed by a request that can read it
+	 * (`canContinue`), and then `resultsAttached` tells the caller to ask for that request. Attaching a
+	 * result to the turn that ends the run would leave it in the transcript unread, so when there is no
+	 * such request the result stays unreported: the end of the response hands it over, or, if the run is
+	 * already over, it starts a turn of its own. Nothing loops - a result that has been handed over is
+	 * marked reported, so no later boundary has one left to attach.
 	 */
-	turnDrafts(): { drafts: ReportDraft[]; resultsAttached: boolean } {
+	turnDrafts(options: { canContinue: boolean }): { drafts: ReportDraft[]; resultsAttached: boolean } {
 		const config = this.#getConfig();
 		if (!config.enabled) return { drafts: [], resultsAttached: false };
 		const registry = this.#getRegistry();
 		const drafts: ReportDraft[] = [];
 		let resultsAttached = false;
 
-		if (config.reportComplete === "turn") {
+		if (config.reportComplete === "turn" && options.canContinue) {
 			const unreported = registry.unreportedTerminal();
 			if (unreported.length > 0) {
 				const notice = this.#noticeDraft(unreported);
@@ -133,43 +160,49 @@ export class StatusReporter {
 	}
 
 	/**
-	 * The point where the model's response would end. Finished results belong here for
-	 * `reportComplete: "settle"`, and a bounded number of continuations per run lets the model act on
-	 * them.
+	 * The point where the model's response would end. For `reportComplete: "settle"` this is where
+	 * finished results are delivered, a bounded number of them per run so the model can act on a result
+	 * without a broken report looping the agent.
 	 *
-	 * A running-task block is attached for `reportRunning: "settle"` without asking for a continuation,
-	 * once per run: the model reads it in the next run, and a task that never ends must not keep this
-	 * one alive.
+	 * The results come back apart from the running-task block because they are handled differently: a
+	 * result has to reach the model in a message the run goes on to answer, while a status block is
+	 * attached and asked about by nobody. At this boundary the transcript ends with the model's own reply,
+	 * so the run cannot continue on its own - attaching a block here would leave it unread, which is what
+	 * used to happen. A queued message is what makes the run ask again.
+	 *
+	 * A running-task block is attached for `reportRunning: "settle"`, once per run: the model reads it in
+	 * its next run, and a task that never ends must not keep this one alive.
 	 */
-	settleReport(options: { canContinue: boolean }): SettleReport {
+	settleReport(): SettleReport {
 		const config = this.#getConfig();
-		if (!config.enabled) return { drafts: [], requestContinue: false };
+		if (!config.enabled) return { results: [], status: [], handOff: false };
 		const registry = this.#getRegistry();
-		const drafts: ReportDraft[] = [];
-		let requestContinue = false;
+		const results: ReportDraft[] = [];
+		const status: ReportDraft[] = [];
+		let handOff = false;
 
 		if (config.reportComplete === "settle") {
 			const unreported = registry.unreportedTerminal();
 			if (unreported.length > 0) {
 				const notice = this.#noticeDraft(unreported);
-				if (notice) drafts.push(notice);
+				if (notice) results.push(notice);
 				registry.markReported(unreported);
-				if (this.#continuations < this.#maxContinuations && options.canContinue) {
-					requestContinue = true;
-					this.#continuations += 1;
-				}
+				// Handing a result over is the continuation itself - the model is asked about it. Past
+				// the budget the notice still goes into the transcript, to be read in the model's next run.
+				handOff = this.#continuations < this.#maxContinuations;
+				if (handOff) this.#continuations += 1;
 			}
 		}
 
 		if (config.reportRunning === "settle" && !this.#runningAtSettle) {
-			const status = this.#statusDraft(this.#running());
-			if (status) {
-				drafts.push(status);
+			const block = this.#statusDraft(this.#running());
+			if (block) {
+				status.push(block);
 				this.#runningAtSettle = true;
 			}
 		}
 
-		return { drafts, requestContinue };
+		return { results, status, handOff };
 	}
 
 	/**

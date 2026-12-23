@@ -74,7 +74,8 @@ test("the two report subcommands explain each mode as they complete it", () => {
 	assert.deepEqual(values(complete), ["report-complete turn", "report-complete settle", "report-complete off"]);
 	assert.match(complete[0]?.description ?? "", /end of each turn/);
 	assert.match(complete[0]?.description ?? "", /wakes a stopped model/);
-	assert.match(complete[1]?.description ?? "", /wakes an idle model/);
+	assert.match(complete[1]?.description ?? "", /asked about when its response ends/);
+	assert.match(complete[1]?.description ?? "", /wakes a stopped model/);
 	assert.match(complete[2]?.description ?? "", /nothing about finished tasks/);
 	assert.deepEqual(values(completeArgs("report-complete o", context())), ["report-complete off"]);
 });
